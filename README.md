@@ -30,6 +30,23 @@ For volume licensing, email [mail@elashri.com](mailto:mail@elashri.com).
 
 [Build from source](docs/development.md) · [Report a bug](https://github.com/MohamedElashri/raqsh/issues/new) · [Contribute](https://github.com/MohamedElashri/raqsh/compare) · [Leave a tip on Ko-fi](https://ko-fi.com/melashri)
 
+## Build from source
+
+Use Meson 1.3+, Ninja, the pinned Node, pnpm and Rust versions, and the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+
+```sh
+meson setup build-meson
+meson compile -C build-meson setup
+meson compile -C build-meson
+meson test -C build-meson --print-errorlogs
+```
+
+The desktop app and `raqsh-mcp` share the Cargo output directory at
+`build-meson/cargo-target/`. Use the `dev` target for live reload, `frontend` for
+the web assets, or `bundle` to make local packages with the helper included.
+Use `-Dbuildtype=debug` to retain full debug symbols.
+
 ## LICENCE
 
 The public source and downloads are covered by the PolyForm Noncommercial License 1.0.0. Commercial use outside its permissions requires a separate licence. [Read the licence](LICENSE) · [End User Licence Agreement](https://melashri.net/raqsh/eula/)
