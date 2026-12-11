@@ -26,7 +26,7 @@ pub async fn save_board_template(
     document: TemplateDocument,
 ) -> Result<TemplateInfo, String> {
     state
-        .call(move |store| store.save_board_template(id, document))
+        .call_edit(move |store| store.save_board_template(id, document))
         .await
 }
 
@@ -38,7 +38,7 @@ pub async fn update_board_template(
     document: TemplateDocument,
 ) -> Result<TemplateDocument, String> {
     state
-        .call(move |store| store.update_board_template(id, expected, document))
+        .call_edit(move |store| store.update_board_template(id, expected, document))
         .await
 }
 
@@ -97,6 +97,6 @@ pub async fn new_board_from_template(
     title: String,
 ) -> Result<Board, String> {
     state
-        .call(move |store| store.new_board_from_template(project, id, &title))
+        .call_edit(move |store| store.new_board_from_template(project, id, &title))
         .await
 }

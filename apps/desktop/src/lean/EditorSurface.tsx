@@ -51,6 +51,7 @@ type Props = {
   keepTool: boolean;
   dark: boolean;
   readOnly: boolean;
+  viewOnly: boolean;
   canEdit: () => boolean;
   onReady: () => void;
   onView: (zoom: number) => void;
@@ -328,7 +329,7 @@ export default function EditorSurface(props: Props) {
     }}
     onPointerDownCapture={(event) => {
       if (event.button !== 0) return;
-      if (!props.canEdit()) {
+      if (!props.viewOnly && !props.canEdit()) {
         event.preventDefault();
         event.stopPropagation();
         return;
@@ -357,6 +358,7 @@ export default function EditorSurface(props: Props) {
         if (targets.length) api.scrollToContent(targets, { animate: true });
       }}
       onLibraryChange={(items) => {
+        if (current.current.viewOnly) return;
         try {
           localStorage.setItem(libraryKey, JSON.stringify(items));
         } catch {

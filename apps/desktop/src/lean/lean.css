@@ -175,6 +175,7 @@
 }
 .lean-presence > span { width: 8px; height: 8px; border: 1px solid currentColor; border-radius: 50%; }
 .lean-presence[aria-expanded="true"], .lean-presence:hover { color: var(--ink); }
+.read-only-card-description { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .board-menu, .lean-shelf, .agent-panel, .lean-status[data-visible="true"] {
   border: 1px solid var(--line);

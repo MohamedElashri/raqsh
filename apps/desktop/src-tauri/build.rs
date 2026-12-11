@@ -3,6 +3,12 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "read_preferences",
             "save_preferences",
+            "license_status",
+            "install_license",
+            "begin_managed_licence",
+            "complete_managed_licence",
+            "renew_managed_licence",
+            "open_licence_account",
             "list_projects",
             "choose_project",
             "list_boards",

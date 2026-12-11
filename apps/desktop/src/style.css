@@ -71,6 +71,7 @@ textarea { padding: 7px 9px; }
 .app-mark { display: flex; gap: 10px; align-items: center; margin: 2px 4px 28px; }
 .app-mark h1 { font-size: 1.15rem; margin: 0; letter-spacing: -0.035em; }
 .edition-label { color: var(--muted); font-size: .8rem; margin: 2px 0 0; }
+.licence-link { background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: .17em; }
 .about-license-summary { margin-block: 0 12px; }
 .library-heading, .library-actions, .board-row, .dialog-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .library-heading { justify-content: space-between; margin-bottom: 14px; }
@@ -192,8 +193,12 @@ dialog p:first-child { margin-top: 0; }
 }
 .about-project-links a:hover { background: var(--control); }
 .about-project-links svg { flex: none; color: var(--muted); }
-.about-updates, .about-credits { border-block-start: 1px solid var(--line); margin-block-start: 16px; padding-block-start: 13px; }
-.about-updates h3 { font-size: 1rem; }
+.about-updates, .about-licence, .about-credits { border-block-start: 1px solid var(--line); margin-block-start: 16px; padding-block-start: 13px; }
+.about-updates h3, .about-licence h3 { font-size: 1rem; }
+.about-licence p { margin: 7px 0; }
+.licence-form { display: flex; align-items: start; flex-direction: column; gap: 6px; margin-top: 10px; }
+.licence-form input { width: 100%; }
+.licence-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .about-updates [role="status"], .about-credits { color: var(--muted); }
 .about-updates p { margin: 7px 0 12px; overflow-wrap: anywhere; }
 .about-updates .primary { min-width: 9rem; }

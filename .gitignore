@@ -4,6 +4,8 @@
 /plan.md
 /AGENTS.md
 /apps/desktop/node_modules/
+/services/licensing/node_modules/
+/services/licensing/.env
 /apps/desktop/dist/
 /apps/desktop/.generated-public/
 /apps/desktop/src/generated/

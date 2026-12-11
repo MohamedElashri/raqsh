@@ -29,6 +29,8 @@ jobs:
     timeout-minutes: 45
     env:
       RAQSH_UPDATER_PUBLIC_KEY: ${{ vars.RAQSH_UPDATER_PUBLIC_KEY }}
+      RAQSH_LICENCE_ORIGIN: ${{ vars.RAQSH_LICENCE_ORIGIN }}
+      RAQSH_GRANT_PUBLIC_KEYS: ${{ vars.RAQSH_GRANT_PUBLIC_KEYS }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,6 +59,8 @@ jobs:
         run: pnpm test:unit
       - name: Run macOS live tests before signing
         if: runner.os == 'macOS'
+        env:
+          RAQSH_SOURCE_BUILD: '1'
         run: pnpm test:macos
       - name: Build Linux packages
         if: runner.os == 'Linux'

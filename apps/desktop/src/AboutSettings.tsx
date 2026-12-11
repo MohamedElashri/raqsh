@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
+import { ManagedLicence } from "./ManagedLicence";
 import aboutLinks from "./about-links.json";
 import { brand } from "./generated/brand";
 import { edition } from "./generated/edition";
@@ -16,6 +17,9 @@ const fontNotices = import.meta.glob<string>(
 
 type Stage = "disabled" | "idle" | "current" | "available" | "downloaded" | "installed";
 type UpdateInfo = { currentVersion: string; version: string | null; stage: Stage };
+export type LicenseStatus = { state: "trial"; daysRemaining: number; refreshAfterSeconds: number }
+  | { state: "expired" } | { state: "licensed" } | { state: "activationRequired" }
+  | { state: "managed"; kind: "trial" | "paid"; expiresAt: number; trialEnd: number | null; renew: boolean; refreshAfterSeconds: number };
 const actions = {
   idle: ["check_update", "Check for updates", "Checking GitHub…"],
   current: ["check_update", "Check again", "Checking GitHub…"],
@@ -30,12 +34,22 @@ const projectLinks = [
   { label: "Report an issue", url: aboutLinks.issues },
 ];
 
-export function AboutSettings({ onClose, onBack }: { onClose: () => void; onBack: () => void }) {
+export function AboutSettings({ onClose, onBack, licenseStatus, licenseError, onLicenceInstalled }: {
+  onClose: () => void;
+  onBack: () => void;
+  licenseStatus?: LicenseStatus;
+  licenseError: string;
+  onLicenceInstalled: (status: LicenseStatus) => void;
+}) {
   const [info, setInfo] = useState<UpdateInfo>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [linkError, setLinkError] = useState("");
+  const [installingLicence, setInstallingLicence] = useState(false);
+  const [installError, setInstallError] = useState("");
   const running = useRef(false);
+  const licenceRunning = useRef(false);
+  const licenceMessage = useRef<HTMLParagraphElement>(null);
 
   useEffect(() => {
     // Reading the in-process state never contacts GitHub.
@@ -44,6 +58,28 @@ export function AboutSettings({ onClose, onBack }: { onClose: () => void; onBack
       .catch((failure) => { if (mounted) setError(String(failure)); });
     return () => { mounted = false; };
   }, []);
+
+  async function installLicence(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (licenceRunning.current) return;
+    const key = String(new FormData(event.currentTarget).get("key")).trim();
+    if (!key) {
+      setInstallError("Paste your licence key first.");
+      return;
+    }
+    licenceRunning.current = true;
+    setInstallingLicence(true);
+    setInstallError("");
+    try {
+      onLicenceInstalled(await invoke<LicenseStatus>("install_license", { key }));
+      licenceMessage.current?.focus();
+    } catch (failure) {
+      setInstallError(String(failure));
+    } finally {
+      licenceRunning.current = false;
+      setInstallingLicence(false);
+    }
+  }
 
   const action = edition.publicUpdates && info && info.stage !== "disabled" ? actions[info.stage] : undefined;
   const messages: Record<Stage, string> = {
@@ -83,17 +119,20 @@ export function AboutSettings({ onClose, onBack }: { onClose: () => void; onBack
     void invoke("open_about_link", { url: href }).catch((failure) => setLinkError(String(failure)));
   }
 
-  return <Modal title={`About ${brand.displayName}`} className="about-settings" cancel={() => { if (!running.current) onClose(); }}>
+  const blocked = busy || installingLicence;
+  return <Modal title={`About ${brand.displayName}`} className="about-settings" cancel={() => {
+    if (!running.current && !licenceRunning.current) onClose();
+  }}>
     <header className="settings-header">
       <div className="settings-heading">
-        <button type="button" aria-label="Back to Settings" disabled={busy} onClick={onBack}><Icon name="back" size={16} /></button>
+        <button type="button" aria-label="Back to Settings" disabled={blocked} onClick={onBack}><Icon name="back" size={16} /></button>
         <h2>About</h2>
       </div>
       <div className="about-header-actions">
-        <a className="about-tip" href={aboutLinks.support} onClick={openLink}>
+        {!edition.trialDays && <a className="about-tip" href={aboutLinks.support} onClick={openLink}>
           <span aria-hidden="true">♥</span> Leave a tip on Ko-fi
-        </a>
-        <button type="button" data-initial-focus disabled={busy} onClick={onClose}>Done</button>
+        </a>}
+        <button type="button" data-initial-focus disabled={blocked} onClick={onClose}>Done</button>
       </div>
     </header>
     <section aria-labelledby="about-heading">
@@ -102,19 +141,41 @@ export function AboutSettings({ onClose, onBack }: { onClose: () => void; onBack
         <div>
           <h3 id="about-heading">{brand.displayName}</h3>
           {info && <p className="about-version">Version {info.currentVersion}</p>}
-          <p className="edition-label">{edition.label}</p>
+          {!edition.trialDays && <p className="edition-label">{edition.label}</p>}
           <p className="about-tagline">{brand.tagline}</p>
         </div>
       </div>
       <p className="about-description">Raqsh is a local-first whiteboard for planning with coding agents. Map task dependencies, sketch on the Excalidraw canvas, and share board feedback with agents you pair through MCP.</p>
-      <p className="about-license-summary">
+      {!edition.trialDays && <p className="about-license-summary">
         {edition.summary} <a href={aboutLinks.eula} onClick={openLink}>End User Licence Agreement</a>
         {edition.publicUpdates && <> · <a href={aboutLinks.licensing} onClick={openLink}>Commercial licensing</a></>}
-      </p>
+      </p>}
       <nav className="about-project-links" aria-label="Raqsh project links">
         {projectLinks.map(({ label, url }) => <a key={url} href={url} onClick={openLink}>{label}<Icon name="arrow" size={15} /></a>)}
       </nav>
     </section>
+    {edition.managed ? <ManagedLicence status={licenseStatus} statusError={licenseError} onStatus={onLicenceInstalled} />
+      : !!edition.trialDays && <section className="about-licence" aria-labelledby="about-licence-heading">
+      <h3 id="about-licence-heading">Licence</h3>
+      <p role="status" tabIndex={-1} ref={licenceMessage}>{licenseStatus?.state === "licensed"
+        ? "A Raqsh licence is installed for this user."
+        : licenseStatus?.state === "expired"
+          ? "Your trial has ended. Existing boards are read-only. Install a licence to resume editing."
+          : licenseStatus?.state === "trial"
+            ? `${licenseStatus.daysRemaining} ${licenseStatus.daysRemaining === 1 ? "day" : "days"} left in your ${edition.trialDays}-day trial.`
+            : licenseError ? "Licence status unavailable." : "Checking licence status…"}</p>
+      {licenseError && <p className="library-error" role="alert">{licenseError}</p>}
+      {licenseStatus?.state !== "licensed" && <>
+        <a href={aboutLinks.licensing} onClick={openLink}>Get a licence</a>
+        <form className="licence-form" onSubmit={(event) => void installLicence(event)}>
+          <label htmlFor="licence-key">Licence key</label>
+          <input id="licence-key" name="key" type="text" autoComplete="off" spellCheck={false}
+            required maxLength={2048} disabled={blocked} />
+          <button type="submit" className="primary" disabled={blocked}>{installingLicence ? "Verifying…" : "Install licence"}</button>
+        </form>
+        {installError && <p className="library-error" role="alert">{installError}</p>}
+      </>}
+    </section>}
     <section className="about-updates" aria-labelledby="about-updates-heading">
       <h3 id="about-updates-heading">Software updates</h3>
       <p role="status">{busy && action ? action[2] : info ? messages[info.stage] : "Loading version…"}</p>

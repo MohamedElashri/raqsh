@@ -25,7 +25,7 @@ pub async fn save_verification(
     check: VerificationDraft,
 ) -> Reply<CardVerification> {
     state
-        .call(move |store| store.record_verification(scope, card, id, check))
+        .call_edit(move |store| store.record_verification(scope, card, id, check))
         .await
 }
 
@@ -37,7 +37,7 @@ pub async fn remove_verification(
     id: Id,
 ) -> Reply<()> {
     state
-        .call(move |store| store.remove_verification(scope, card, id))
+        .call_edit(move |store| store.remove_verification(scope, card, id))
         .await
 }
 

@@ -4,6 +4,8 @@
   "windows": ["main"],
   "permissions": [
     "allow-read-preferences", "allow-save-preferences",
+    "allow-license-status", "allow-install-license",
+    "allow-begin-managed-licence", "allow-complete-managed-licence", "allow-renew-managed-licence", "allow-open-licence-account",
     "allow-list-projects", "allow-choose-project", "allow-list-boards", "allow-create-board",
     "allow-rename-board", "allow-delete-board", "allow-open-board", "allow-close-board",
     "allow-apply-operation", "allow-save-drawing", "allow-import-board", "allow-export-board",

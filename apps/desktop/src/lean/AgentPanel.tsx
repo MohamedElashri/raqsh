@@ -16,7 +16,7 @@ const states: Record<Feedback["state"], string> = {
   queued: "Queued", offered: "Offered to client", acknowledged: "Acknowledged", cancelled: "Cancelled",
 };
 
-export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: () => void }) {
+export default function AgentPanel({ scope, readOnly, onClose }: { scope: Scope; readOnly: boolean; onClose: () => void }) {
   const [bindings, setBindings] = useState<Binding[]>([]);
   const [feedback, setFeedback] = useState<FeedbackList>({ items: [], expanded: false, hasOlder: false });
   const [selected, setSelected] = useState<Id>();
@@ -166,7 +166,7 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
   const older = items.at(-1);
   return <aside id="board-agents" className="agent-panel" aria-label="Paired agents">
     <header><h2>Paired agents</h2><button type="button" onClick={onClose}>Close</button></header>
-    <form onSubmit={pair}>
+    {!readOnly && <form onSubmit={pair}>
       <label>Client<select name="provider" value={selectedProvider} onChange={(event) => setProvider(event.target.value)}>
         {clients.map((client) => <option key={client.id} value={client.id} disabled={client.automatic && !client.installed}>
           {client.name}{!client.automatic ? " (manual setup)" : client.installed ? "" : " (not installed)"}
@@ -177,13 +177,13 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
         placeholder={selectedClient?.name ?? "Client name"} /></label>
       <label className="project-grant"><input type="checkbox" name="project" /> Allow access to all boards in this project</label>
       <button type="submit" disabled={busy}>Approve pairing</button>
-    </form>
+    </form>}
     <details className="agent-skill">
       <summary>Raqsh skill</summary>
       <p>Give a paired agent instructions for updating cards and responding to board feedback.</p>
       {selectedClient?.skillPath && <p>Install in this project at <code>{selectedClient.skillPath}</code>.</p>}
       <div className="agent-actions">
-        {selectedClient?.skillPath && <button type="button" disabled={busy} onClick={() => run(async () => {
+        {selectedClient?.skillPath && <button type="button" disabled={busy || readOnly} onClick={() => run(async () => {
           const installed = await invoke<boolean>("install_board_skill", { scope, provider: selectedClient.id });
           setConnected(installed ? "Skill installed. Open a new client session from this project."
             : "A skill file already exists at this path and was kept.");
@@ -210,7 +210,7 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
           onFocus={(event) => event.target.select()} />
         {shownConfig.instructions && <p>For manual cleanup, remove only <code>{shownConfig.server}</code> from the client configuration.</p>}
         <div className="agent-actions">{clients.filter((client) => client.automatic && client.installed).map((client) =>
-          <button key={client.id} type="button" disabled={busy} onClick={() => run(async () => {
+          <button key={client.id} type="button" disabled={busy || readOnly} onClick={() => run(async () => {
             await invoke("connect_client", { scope, binding: binding.id, provider: client.id });
             setConnected(`${client.name} registered. Open a new session to use this pairing.`);
           })}>Connect {client.name}</button>)}</div>
@@ -226,10 +226,10 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
         })}>Revoke pairing</button>
         <button type="button" onClick={() => setRevoking(undefined)}>Keep pairing</button>
       </div>}
-      <form onSubmit={send}>
+      {!readOnly && <form onSubmit={send}>
         <label>Feedback to {binding.label}<textarea name="feedback" dir="auto" required maxLength={2048} /></label>
         <button type="submit" disabled={busy}>Queue feedback</button>
-      </form>
+      </form>}
     </>}
     {message && <output role="alert">{message}</output>}
     {connected && <output role="status">{connected}</output>}

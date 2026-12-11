@@ -12,7 +12,7 @@ const PUBLIC_KEY: Option<&str> = option_env!("RAQSH_UPDATER_PUBLIC_KEY");
 
 fn ensure_public_updates() -> Result<(), String> {
     match include_str!("../generated/edition") {
-        "noncommercial" => Ok(()),
+        "noncommercial" | "trial" | "managed" => Ok(()),
         _ => Err("Commercial edition updates are available from your Ko-fi order.".into()),
     }
 }

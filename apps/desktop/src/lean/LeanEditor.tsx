@@ -32,7 +32,9 @@ type Props = {
   registerClose: MutableRefObject<((windowClose: boolean) => void) | undefined>;
   onClose: () => void;
   dark: boolean;
+  readOnly: boolean;
   onSettings: (trigger: HTMLElement) => void;
+  onLicence: (trigger: HTMLElement) => void;
 };
 
 const tools: { id: Exclude<Tool, "connect" | "frame" | "laser">; label: string; key?: string; number?: string }[] = [
@@ -61,7 +63,7 @@ function deadline<T>(task: Promise<T>, timeout: number) {
   });
 }
 
-export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, dark, onSettings }: Props) {
+export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, dark, readOnly, onSettings, onLicence }: Props) {
   const { scope, board: info, drawing } = opened;
   const [board] = useState<Board>(() => ({ ...drawing, nodes: opened.nodes.sort(ordered), edges: opened.edges }));
   const [nodeIndex] = useState(() => new Map(board.nodes.map((node) => [node.id, node])));
@@ -120,6 +122,13 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   const mounted = useRef(false);
   const remoteRefresh = useRef<() => void>();
   const [saver] = useState(() => new Checkpoint(scope, info.drawingRevision, drawing, setSaveState));
+  useEffect(() => {
+    saver.setPaused(readOnly);
+    if (readOnly) {
+      dependency.current = undefined;
+      setTool("select");
+    }
+  }, [readOnly, saver]);
   useEffect(() => {
     const flushHidden = () => {
       if (document.hidden && !locked.current) void saver.flush().catch(() => {});
@@ -265,7 +274,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   }
 
   function canEdit() {
-    return !locked.current && !semantic.current && !failed.current && !remoteBusy.current;
+    return !readOnly && !locked.current && !semantic.current && !failed.current && !remoteBusy.current;
   }
 
   function commit(changes: Change[], nextScene?: ExcalidrawScene, history: HistoryAction = "record", selected?: BoardSelection) {
@@ -318,7 +327,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   }
 
   function connect(card?: Card) {
-    if (!card || locked.current) return;
+    if (!card || readOnly || locked.current) return;
     const source = dependency.current;
     if (source && source !== card.id) {
       const accepted = commit([{ type: "setEdge", edge: { id: id(), from: source, to: card.id, kind: "dependency", revision: 0 } }]);
@@ -330,7 +339,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   }
 
   function addCard() {
-    if (edit || locked.current || active.current || semantic.current || failed.current) return;
+    if (edit || active.current || !canEdit()) return;
     const camera = view.current;
     const shift = 32 * (board.nodes.length % 7);
     const at: Point = [geometry((70 + shift - camera.x) / camera.zoom), geometry((90 + shift - camera.y) / camera.zoom)];
@@ -401,15 +410,17 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   latestClose.current = leave;
 
   async function prepareExport(format: "png" | "svg" | "board") {
-    if (locked.current || active.current) return;
+    if (locked.current || (active.current && !readOnly)) return;
     settleScene.current?.();
     locked.current = true;
     setPending(true);
     try {
-      await deadline(flush(), 4_000);
+      if (readOnly) await semantic.current;
+      else await deadline(flush(), 4_000);
       const written = format === "board"
         ? await invoke<boolean>("export_board", { scope })
-        : await invoke<boolean>("export_preview", await (await exportScene(board.nodes, board.edges, sceneRef.current, format)).arrayBuffer(),
+        : await invoke<boolean>("export_preview", await (await exportScene(board.nodes, board.edges,
+          readOnly ? openScene(await saver.lastCommitted()) : sceneRef.current, format)).arrayBuffer(),
           { headers: { "x-board-image": format } });
       if (written) setNotice("Export saved.");
     } catch (error) {
@@ -471,7 +482,8 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   }
 
   function editCard(card: Card) {
-    if (!edit && !locked.current && !semantic.current && !failed.current && !remoteBusy.current) {
+    if (readOnly) selectCard(card);
+    else if (!edit && canEdit()) {
       selectCard(card);
       openEdit({ card, fresh: false });
     }
@@ -539,6 +551,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   }
 
   function selectTool(next: Tool) {
+    if (readOnly && next !== "pan" && next !== "select") return;
     setTool(next);
     surface()?.focus({ preventScroll: true });
     dependency.current = undefined;
@@ -608,6 +621,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   const edge = count === 1 && selection.edges.size ? board.edges.find((edge) => selection.edges.has(edge.id)) : undefined;
   const group = card && nodeIndex.get(card.parent ?? "");
   const unavailable = pending || !canEdit();
+  const inspectionUnavailable = readOnly ? pending : unavailable;
   return (
     <div className="board-editor lean-editor" ref={panel} data-fixture={window.__BOARD_FIXTURE__}
       data-initial-elements={opened.nodes.length * 2 + opened.edges.length + (drawing.excalidraw?.elements.length ?? drawing.strokes.length)}
@@ -623,20 +637,20 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
       <details ref={menu} className="board-header">
         <summary className="board-control" aria-label="Board menu" title="Board menu"><Icon name="menu" size={16} /></summary>
         <div className="board-menu">
-          <button type="button" disabled={pending} onClick={() => { closeDisclosure(menu.current); addCard(); }}><Icon name="add" size={16} />Add card</button>
+          <button type="button" disabled={unavailable} onClick={() => { closeDisclosure(menu.current); addCard(); }}><Icon name="add" size={16} />Add card</button>
           <button type="button" data-menu-history="undo" disabled={unavailable || !undoHistory.current.length}
             onClick={() => { closeDisclosure(menu.current); changeHistory(); }}><Icon name="undo" size={16} />Undo</button>
           <button type="button" disabled={unavailable || !redoHistory.current.length}
             onClick={() => { closeDisclosure(menu.current); changeHistory(true); }}><Icon name="redo" size={16} />Redo</button>
           <button type="button" disabled={unavailable || !count}
             onClick={() => { closeDisclosure(menu.current); deleteSelected(); }}>Delete selection</button>
-          <button type="button" disabled={unavailable || !selection.cards.size} onClick={() => {
+          <button type="button" disabled={inspectionUnavailable || !selection.cards.size} onClick={() => {
             const trigger = menu.current?.querySelector("summary");
             if (!trigger) return;
             closeDisclosure(menu.current);
             openAgentBrief(trigger);
           }}>Copy agent brief</button>
-          <button type="button" disabled={unavailable} onClick={() => { closeDisclosure(menu.current); setReview("summary"); }}>Review summary…</button>
+          <button type="button" disabled={inspectionUnavailable} onClick={() => { closeDisclosure(menu.current); setReview("summary"); }}>Review summary…</button>
           <button type="button" disabled={unavailable} onClick={() => {
             if (active.current) return;
             closeDisclosure(menu.current);
@@ -658,11 +672,13 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
           <button type="button" disabled={pending} onClick={() => leave(false)}><Icon name="back" size={16} />Close board</button>
         </div>
       </details>
-      <p id="board-keyboard-summary" className="visually-hidden">Press N to add a card. Arrow keys move the selection. Enter edits the selected card or text. F1 opens all shortcuts.</p>
+      <p id="board-keyboard-summary" className="visually-hidden">{readOnly
+        ? "Read-only board. Use the board menu to export or the Library to browse cards."
+        : "Press N to add a card. Arrow keys move the selection. Enter edits the selected card or text. F1 opens all shortcuts."}</p>
       <div role="status" aria-atomic="true" className="visually-hidden">{card ? `Selected ${card.title}` : count ? `${count} selected` : ""}</div>
       <EditorSurface board={board} scene={scene} container={canvas} cardsLayer={cardsLayer} cards={cards} active={active}
         controller={controller} sync={settleScene} selection={selection} view={view} tool={tool} keepTool={keepTool}
-        dark={dark} canEdit={canEdit} readOnly={pending || !!edit || keyboardHelp || !!closeFailure}
+        dark={dark} canEdit={canEdit} viewOnly={readOnly} readOnly={readOnly || pending || !!edit || keyboardHelp || !!closeFailure}
         onReady={() => {
           const api = controller.current;
           if (fitOnOpen && api) {
@@ -691,10 +707,10 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
       </div>
       {!board.nodes.length && !scene.elements.length && <div className="lean-empty">
         <strong>{brand.displayName}</strong>
-        <p>Draw here. Your plan starts on the board.</p>
-        <small>Press N to add a card, or pick a tool to sketch and write.</small>
+        <p>{readOnly ? "This board is empty." : "Draw here. Your plan starts on the board."}</p>
+        {!readOnly && <small>Press N to add a card, or pick a tool to sketch and write.</small>}
       </div>}
-      <div className="lean-toolbar" role="toolbar" aria-label="Board tools">
+      {!readOnly && <div className="lean-toolbar" role="toolbar" aria-label="Board tools">
         <button type="button" aria-pressed={keepTool} onClick={() => setKeepTool(!keepTool)}
           aria-label="Keep selected tool active" title="Keep selected tool active after drawing (Q)">
           <Icon name={keepTool ? "lock" : "unlock"} size={16} />
@@ -737,7 +753,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
             }}><Icon name="connect" size={16} />Mermaid diagram</button>
           </div>
         </details>
-      </div>
+      </div>}
       <div className="lean-view">
         <div className="lean-zoom board-control" role="group" aria-label="Canvas view">
           <button type="button" onClick={() => zoom(1 / 1.1)} aria-label="Zoom out" title="Zoom out"><Icon name="minus" size={16} /></button>
@@ -780,7 +796,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
               requestAnimationFrame(() => panel.current?.querySelector<HTMLButtonElement>(".agent-panel header button")?.focus());
             }
           }}><span aria-hidden="true" />Agents</button>
-      {agents && <AgentPanel scope={scope} onClose={() => closePanel("agents")} />}
+      {agents && <AgentPanel scope={scope} readOnly={readOnly} onClose={() => closePanel("agents")} />}
       {!agents && (inspector || typedSelected) && <div className="lean-shelf">
       {inspector && <aside id="board-card-list" className="lean-inspector" aria-label="Card list">
         <header><h2>Cards</h2><button type="button" title="Close cards" aria-label="Close cards" onClick={() => closePanel("cards")}><Icon name="close" size={16} /></button></header>
@@ -807,9 +823,10 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
         <strong dir="auto">{card.title}</strong>
         <small>{kinds[card.kind]} · {statuses[card.status]} · {priorities[card.priority]}{group && ` · ${group.title}`}</small>
         {card.kind === "task" && <small>Status source {card.statusSource ? "paired client" : "local editor"}</small>}
+        {readOnly && card.description && <p dir="auto" className="read-only-card-description">{card.description}</p>}
         <div>
           <button type="button" disabled={unavailable} onClick={() => editCard(card)}>Edit card</button>
-          <button type="button" disabled={unavailable} onClick={() => setReview(card)}>Verification…</button>
+          <button type="button" disabled={inspectionUnavailable} onClick={() => setReview(card)}>Verification…</button>
           <button type="button" disabled={unavailable} onClick={() => commit([setNode({ ...card, dropped: !card.dropped })])}>{card.dropped ? "Restore" : "Drop"}</button>
           <button type="button" disabled={unavailable} onClick={() => reorder(card, -1)}>Move earlier</button>
           <button type="button" disabled={unavailable} onClick={() => reorder(card, 1)}>Move later</button>
@@ -826,14 +843,14 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
         <div>
           <button type="button" disabled={unavailable || !selection.cards.size}
             onClick={duplicateSelected}>Duplicate</button>
-          <button type="button" disabled={unavailable || !selection.cards.size}
+          <button type="button" disabled={inspectionUnavailable || !selection.cards.size}
             onClick={(event) => openAgentBrief(event.currentTarget)}>Copy agent brief</button>
           <button type="button" disabled={unavailable} onClick={deleteSelected}>Delete</button>
         </div>
       </aside>}
       </div>}
       {agentBrief && <AgentBriefDialog brief={agentBrief} close={closeAgentBrief} />}
-      {review && <VerificationDialog scope={scope} card={review === "summary" ? undefined : review}
+      {review && <VerificationDialog scope={scope} readOnly={readOnly} card={review === "summary" ? undefined : review}
         cards={board.nodes} boardTitle={info.title} onClose={() => setReview(undefined)} />}
       {savingTemplate && <SaveBoardTemplate scope={scope} onClose={closeTemplateCapture}
         onSaved={() => { setNotice("Template saved."); closeTemplateCapture(); }} />}
@@ -887,26 +904,28 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
           </div>
         <div className="dialog-actions">
           {remoteBusy.current && <span role="status">Syncing board…</span>}
+          {readOnly && <button type="button" onClick={(event) => onLicence(event.currentTarget)}>Manage licence</button>}
           <button type="button" onClick={cancelEdit}>Cancel</button>
           <button type="submit" disabled={unavailable}>{edit.fresh ? "Create card" : "Save card"}</button>
         </div>
         </form>
       </Modal>}
-      <div className="lean-status" data-visible={!!(notice || failed.current || saveState.failed || saveState.pending)}>
+      <div className="lean-status" data-visible={!!(readOnly || notice || failed.current || saveState.failed || saveState.pending)}>
+        {readOnly && <div><span>Read-only board</span>{" "}<button type="button" onClick={(event) => onLicence(event.currentTarget)}>Manage licence</button></div>}
         {notice ? <output data-card-save="">{notice}</output> : <span className="visually-hidden">Revision {revision.current}</span>}
         <output data-drawing-save="" className={saveState.failed || saveState.pending ? undefined : "visually-hidden"}>{saveState.message}</output>
-        {failed.current && <div><button type="button" disabled={pending} onClick={() => { if (failed.current) send(failed.current); }}>Retry card change</button>
+        {failed.current && <div><button type="button" disabled={pending || readOnly} onClick={() => { if (failed.current) send(failed.current); }}>Retry card change</button>
           <button type="button" disabled={pending} onClick={() => {
             failed.current = undefined;
             setNotice("");
             if (remoteNeeded.current) scheduleRemote();
           }}>Dismiss card change</button></div>}
-        {saveState.failed && <button type="button" disabled={pending} onClick={() => void saver.flush().catch(() => {})}>Retry drawing save</button>}
+        {saveState.failed && <button type="button" disabled={pending || readOnly} onClick={() => void saver.flush().catch(() => {})}>Retry drawing save</button>}
       </div>
       {closeFailure && <Modal title="Could not close board" className="lean-close" cancel={() => setCloseFailure(undefined)} role="alertdialog">
         <p>{closeFailure.message}</p>
         <button type="button" onClick={() => leave(closeFailure.windowClose)}>Retry close</button>
-        <button type="button" data-initial-focus onClick={() => setCloseFailure(undefined)}>Keep editing</button>
+        <button type="button" data-initial-focus onClick={() => setCloseFailure(undefined)}>{readOnly ? "Return to board" : "Keep editing"}</button>
         <button type="button" onClick={() => leave(closeFailure.windowClose, true)}>Discard pending changes</button>
       </Modal>}
     </div>

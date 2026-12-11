@@ -7,6 +7,7 @@ mod bridge;
 mod commands;
 mod file_dialog;
 mod github_issue;
+mod licensing;
 mod mcp_setup;
 mod preferences;
 mod updates;
@@ -72,9 +73,16 @@ fn main() -> tauri::Result<()> {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
+        .manage(licensing::managed::Network::default())
         .invoke_handler(tauri::generate_handler![
             commands::read_preferences,
             commands::save_preferences,
+            licensing::license_status,
+            licensing::install_license,
+            licensing::managed::begin_managed_licence,
+            licensing::managed::complete_managed_licence,
+            licensing::managed::renew_managed_licence,
+            licensing::managed::open_licence_account,
             commands::list_projects,
             commands::choose_project,
             commands::list_boards,
@@ -135,7 +143,7 @@ fn main() -> tauri::Result<()> {
             let library = app.path().app_data_dir()?.join("library");
             #[cfg(all(target_os = "macos", feature = "macos-live-test"))]
             let library = live_library.unwrap_or(library);
-            app.manage(commands::Desktop::start(library)?);
+            app.manage(commands::Desktop::start(library, app.handle().clone())?);
             app.manage(bridge::RuntimeBridge::start(
                 app.handle().clone(),
                 socket_owner,

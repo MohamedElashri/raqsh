@@ -14,7 +14,7 @@ The installer adds an app menu entry and puts the command in `~/.local/bin`. Run
 
 ## Use the Linux archive
 
-Download the Linux `.tar.gz` and `SHA256SUMS` from the same release. In the download directory, verify the archive before extracting it. For the noncommercial edition, run the commands below. For the commercial archive, use its filename from your Ko-fi download.
+Download the Linux `.tar.gz` and `SHA256SUMS` from the same public release. In the download directory, verify the archive before extracting it.
 
 ```sh
 grep '  raqsh-linux-x86_64\.tar\.gz$' SHA256SUMS | sha256sum --check &&
@@ -31,7 +31,7 @@ The installer puts the app and MCP helper in `~/.local/opt/raqsh`, links `~/.loc
 
 ## Update or remove a user installation
 
-Close Raqsh and rerun the website installer to update the noncommercial edition. For a downloaded archive, verify and extract it in a fresh directory, then run its installer. This replaces the app at the same path, so existing MCP registrations keep working. Get commercial updates from your Ko-fi order.
+Close Raqsh and rerun the website installer to update. For a downloaded archive, verify and extract it in a fresh directory, then run its installer. This replaces the app at the same path, so existing MCP registrations keep working.
 
 To remove the installed app, delete `~/.local/opt/raqsh`, the `~/.local/bin/raqsh` link, and `applications/raqsh-user.desktop` under `${XDG_DATA_HOME:-$HOME/.local/share}`. These are separate from your boards and preferences.
 

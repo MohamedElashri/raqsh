@@ -136,9 +136,20 @@ impl std::fmt::Display for Denied {
 }
 impl std::error::Error for Denied {}
 
+#[derive(Debug)]
+struct EditingLocked(String);
+impl std::fmt::Display for EditingLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for EditingLocked {}
+
 fn map_failure(error: Box<dyn std::error::Error + Send + Sync>) -> Failure {
     if error.is::<Denied>() {
         Failure::new("forbidden", error.to_string())
+    } else if error.is::<EditingLocked>() {
+        Failure::new("licence_required", error.to_string())
     } else if let Some(board_domain::Error::Conflict { current }) =
         error.downcast_ref::<board_domain::Error>()
     {
@@ -536,22 +547,49 @@ impl Store {
         &mut self,
         request: Request,
     ) -> std::result::Result<(Value, Option<BoardUpdate>), Failure> {
+        self.bridge_with_edit_check(request, || Ok(()))
+    }
+
+    pub fn bridge_with_edit_check(
+        &mut self,
+        request: Request,
+        check_edit: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> std::result::Result<(Value, Option<BoardUpdate>), Failure> {
         if request.version != VERSION {
             return Err(Failure::new("version", "Unsupported desktop IPC version."));
         }
         if request.request_id.is_nil() {
             return Err(Failure::new("invalid_request", "A request ID is required."));
         }
-        self.dispatch(request).map_err(map_failure)
+        self.dispatch(request, check_edit).map_err(map_failure)
     }
 
-    fn dispatch(&mut self, request: Request) -> Result<(Value, Option<BoardUpdate>)> {
+    fn dispatch(
+        &mut self,
+        request: Request,
+        check_edit: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> Result<(Value, Option<BoardUpdate>)> {
         let binding = self.authenticate(&request.credential)?;
         if matches!(request.call, Call::Revoke(_)) {
             self.revoke(binding.id)?;
             return Ok((json!({ "revoked": true }), Some(BoardUpdate::Bindings)));
         }
         self.project_available(binding.project_id)?;
+        let needs_edit = match &request.call {
+            Call::BoardOpen(input) => input.title.is_some(),
+            Call::BoardApply(_)
+            | Call::BoardSetTaskStatus(_)
+            | Call::BoardGetFeedback(_)
+            | Call::BoardAckFeedback(_)
+            | Call::BoardPostResponse(_) => true,
+            Call::BoardList(_)
+            | Call::BoardGet(_)
+            | Call::BoardSessionState(_)
+            | Call::Revoke(_) => false,
+        };
+        if needs_edit {
+            check_edit().map_err(EditingLocked)?;
+        }
         let value = match request.call {
             Call::BoardList(input) => {
                 if input.project_id.is_some_and(|id| id != binding.project_id) {

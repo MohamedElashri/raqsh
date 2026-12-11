@@ -4,7 +4,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type Form
 import { createRoot } from "react-dom/client";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
-import { AboutSettings } from "./AboutSettings";
+import { AboutSettings, type LicenseStatus } from "./AboutSettings";
 import { Onboarding, onboardingVersion } from "./Onboarding";
 import { Settings } from "./Settings";
 import { TaskBoardDialog } from "./TaskBoardDialog";
@@ -42,6 +42,10 @@ function Workspace() {
   const [busy, setBusy] = useState(false);
   const [overlay, setOverlay] = useState<Overlay>();
   const [libraryReady, setLibraryReady] = useState(false);
+  const [licenseStatus, setLicenseStatus] = useState<LicenseStatus>();
+  const [licenseError, setLicenseError] = useState("");
+  const licenseRequest = useRef(0);
+  const refreshLicence = useRef<() => void>();
   const preferences = usePreferences();
   const tourConsidered = useRef(false);
   const overlayTrigger = useRef<HTMLElement>();
@@ -52,6 +56,80 @@ function Workspace() {
   const active = useRef(false);
   const importInput = useRef<HTMLInputElement>(null);
   const boardFocus = useRef<string>();
+  const readOnly = !!edition.trialDays && licenseStatus?.state !== "licensed" && licenseStatus?.state !== "trial"
+    && licenseStatus?.state !== "managed";
+
+  useEffect(() => {
+    if (!edition.trialDays || !Editor) return;
+    let timer = 0;
+    let disposed = false;
+    let lastRenewal = 0;
+    let lastPurchaseCheck = 0;
+    let renewing = false;
+    function refresh(checkPurchase = false) {
+      if (disposed) return;
+      clearTimeout(timer);
+      const request = ++licenseRequest.current;
+      void invoke<LicenseStatus>("license_status").then((status) => {
+        if (request !== licenseRequest.current) return;
+        setLicenseStatus(status);
+        setLicenseError("");
+        if (status.state === "trial" || status.state === "managed") {
+          timer = window.setTimeout(refresh, status.refreshAfterSeconds * 1000 + 100);
+        }
+        const now = Date.now();
+        const purchaseCheck = checkPurchase && now - lastPurchaseCheck >= 5_000
+          && ((status.state === "managed" && status.kind === "trial") || status.state === "activationRequired");
+        const renewalDue = status.state === "managed" && status.renew && now - lastRenewal >= 4 * 3600_000;
+        if ((purchaseCheck || renewalDue) && !renewing) {
+          if (purchaseCheck) lastPurchaseCheck = now;
+          if (renewalDue) lastRenewal = now;
+          renewing = true;
+          void invoke<LicenseStatus>("renew_managed_licence", { ifRegistered: purchaseCheck }).then(() => refresh()).catch(() => {
+            // The cached grant remains authoritative while the service is unreachable.
+          }).finally(() => { renewing = false; });
+        }
+      }).catch((failure) => {
+        if (request !== licenseRequest.current) return;
+        if (String(failure).startsWith("Board storage is busy.")) {
+          timer = window.setTimeout(refresh, 250);
+          return;
+        }
+        setLicenseStatus(undefined);
+        setLicenseError(String(failure));
+      });
+    }
+    refreshLicence.current = refresh;
+    refresh(true);
+    const subscription = listen("licence-edit-blocked", () => refresh());
+    const checkAfterFocus = () => refresh(true);
+    window.addEventListener("focus", checkAfterFocus);
+    return () => {
+      disposed = true;
+      refreshLicence.current = undefined;
+      ++licenseRequest.current;
+      clearTimeout(timer);
+      void subscription.then((stop) => stop()).catch(() => {});
+      window.removeEventListener("focus", checkAfterFocus);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (readOnly && (overlay === "task" || overlay === "templates")) setOverlay(undefined);
+  }, [readOnly, overlay]);
+
+  function licenceInstalled(status: LicenseStatus) {
+    ++licenseRequest.current;
+    setLicenseError("");
+    setLicenseStatus(status);
+    refreshLicence.current?.();
+  }
+
+  function openAbout(trigger: HTMLElement) {
+    tourConsidered.current = true;
+    overlayTrigger.current = trigger;
+    setOverlay("about");
+  }
 
   async function run(task: () => Promise<void>) {
     if (pending.current) return;
@@ -171,7 +249,7 @@ function Workspace() {
 
   function submitBoard(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!project) return;
+    if (!project || readOnly) return;
     const form = event.currentTarget;
     const title = String(new FormData(form).get("title"));
     void run(async () => {
@@ -217,7 +295,8 @@ function Workspace() {
 
   const dialog = overlay === "settings" ? <Settings preferences={preferences} onClose={() => setOverlay(undefined)}
     onTour={() => setOverlay("tour")} onAbout={() => setOverlay("about")} />
-    : overlay === "about" ? <AboutSettings onClose={() => setOverlay(undefined)} onBack={() => setOverlay("settings")} />
+    : overlay === "about" ? <AboutSettings onClose={() => setOverlay(undefined)} onBack={() => setOverlay("settings")}
+      licenseStatus={licenseStatus} licenseError={licenseError} onLicenceInstalled={licenceInstalled} />
     : overlay === "task" && project ? <TaskBoardDialog projectTitle={project.title} busy={busy} error={error}
       onCreate={createTaskBoard} onClose={() => { setError(""); setOverlay(undefined); }} />
     : overlay === "templates" && project ? <BoardTemplateLibrary projectTitle={project.title} creating={busy} error={error}
@@ -228,7 +307,7 @@ function Workspace() {
     <main className="board-workspace">
       <Suspense fallback={<p role="status" className="board-loading">Opening board…</p>}>
         <Editor opened={opened.board} fitOnOpen={opened.fitOnOpen} registerClose={close} onClose={closeBoard} dark={preferences.dark}
-          onSettings={openSettings} />
+          readOnly={readOnly} onSettings={openSettings} onLicence={openAbout} />
       </Suspense>
       {dialog}
     </main>
@@ -242,7 +321,11 @@ function Workspace() {
             <img src={icon} width="32" height="32" alt="" />
             <div>
               <h1>{brand.displayName}</h1>
-              <p className="edition-label">{edition.label}</p>
+              {edition.trialDays ? <button type="button" className="edition-label licence-link" onClick={(event) => openAbout(event.currentTarget)}>
+                {licenseStatus?.state === "licensed" || (licenseStatus?.state === "managed" && licenseStatus.kind === "paid") ? "Licensed"
+                  : licenseStatus?.state === "expired" ? "Trial ended"
+                    : licenseStatus?.state === "managed" ? "Free trial" : edition.label}
+              </button> : <p className="edition-label">{edition.label}</p>}
             </div>
           </header>
           {Editor && projects.items.length > 0 && <section aria-label="Projects">
@@ -264,12 +347,15 @@ function Workspace() {
           </button>
         </div>
         {Editor && <div className="library-content">
+        {readOnly && (licenseStatus || licenseError) && <p role="status" className="library-caption">
+          Boards are read-only. <button type="button" className="licence-link" onClick={(event) => openAbout(event.currentTarget)}>Manage licence</button>
+        </p>}
         {project ? <section aria-label="Boards">
           <div className="library-heading"><h2 ref={projectHeading} tabIndex={-1} dir="auto">{project.title}</h2>
             <button className="ui-button" disabled={busy} onClick={() => chooseProject(true)}>Locate folder…</button>
           </div>
           {boards.items.length > 0 && <p className="library-caption">Boards</p>}
-          <div className={boards.items.length ? "library-actions" : "library-actions library-start"}>
+          {!readOnly && <div className={boards.items.length ? "library-actions" : "library-actions library-start"}>
             {!boards.items.length && <div className="library-start-copy">
               <h3>Create your first board</h3>
               <p>Sketch a plan on a blank board, turn a task checklist into cards, or start from a template.</p>
@@ -300,20 +386,20 @@ function Workspace() {
                 showBoard(await invoke<OpenBoard>("open_board", { project: project.id, board: imported.id }));
               });
             }} />
-          </div>
+          </div>}
           <ul className="library-list">{boards.items.map((board) => <li className="board-row" key={board.id}>
             <button className="board-link" data-board-id={board.id} disabled={busy} dir="auto" onClick={() => void run(async () => {
               showBoard(await invoke<OpenBoard>("open_board", { project: project.id, board: board.id }));
             })}><Icon name="board" />{board.title}</button>
-            <button className="ui-button row-action" disabled={busy} onClick={() => setAction({ kind: "rename", board })}>Rename</button>
-            <button className="ui-button row-action" disabled={busy} onClick={() => setAction({ kind: "delete", board })}>Delete</button>
+            <button className="ui-button row-action" disabled={busy || readOnly} onClick={() => setAction({ kind: "rename", board })}>Rename</button>
+            <button className="ui-button row-action" disabled={busy || readOnly} onClick={() => setAction({ kind: "delete", board })}>Delete</button>
           </li>)}</ul>
           {boards.nextOffset !== null && <button className="ui-button" disabled={busy} onClick={() => void run(() => loadBoards(project, boards.nextOffset!))}>More boards</button>}
           {action?.kind === "rename" && <Modal title="Rename board" className="board-dialog" cancel={() => setAction(undefined)}>
             <form key={action.board.id} onSubmit={submitBoard}>
               <label>Rename board<input name="title" aria-label="Rename board title" data-initial-focus required maxLength={256} dir="auto" defaultValue={action.board.title} /></label>
               <div className="dialog-actions">
-                <button type="submit" disabled={busy}>Save name</button>
+                <button type="submit" disabled={busy || readOnly}>Save name</button>
                 <button type="button" onClick={() => setAction(undefined)}>Cancel</button>
               </div>
               {error && <p role="alert">{error}</p>}
@@ -323,7 +409,7 @@ function Workspace() {
             <p>Delete “{action.board.title}” and its contents?</p>
             <div className="dialog-actions">
               <button data-initial-focus onClick={() => setAction(undefined)}>Cancel</button>
-              <button className="danger" disabled={busy} onClick={() => void run(async () => {
+              <button className="danger" disabled={busy || readOnly} onClick={() => void run(async () => {
                 await invoke("delete_board", { project: project.id, board: action.board.id });
                 setAction(undefined);
                 await loadBoards(project);
@@ -336,7 +422,8 @@ function Workspace() {
           <h2 id="project-start-title">{projects.items.length ? "Choose a project" : "Open a project"}</h2>
           <p>{projects.items.length
             ? "Select a saved project from the Projects list to see its boards."
-            : "Choose a folder or Git worktree. Then create a blank board, start from a task, or use a template."}</p>
+            : readOnly ? "Choose a folder or Git worktree to find existing boards."
+              : "Choose a folder or Git worktree. Then create a blank board, start from a task, or use a template."}</p>
           <button ref={projectFolder} className={projects.items.length ? "ui-button" : "ui-button primary"} disabled={busy} onClick={() => chooseProject(false)}><Icon name="folder" />Open project folder…</button>
         </section>}
         {error && !action && overlay !== "task" && overlay !== "templates" && <p className="library-error" role="alert">{error}</p>}

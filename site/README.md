@@ -17,12 +17,19 @@ The hero serves 800px and 1600px WebP sizes alongside the full capture. If the c
 
 The **Publish website** workflow deploys changes to `site/` from `main` and supports manual runs from the same branch. It verifies the pinned Nida release and uploads `site/public/` to GitHub Pages. The production URL in `config.toml` sets the canonical links and sitemap for `https://melashri.net/raqsh/`.
 
-## Commercial pricing
+## Trial pricing
 
-The pricing section uses the amount in `data/downloads.toml`. It shows
-“Coming to Ko-fi” until both `commercial_product` and `commercial_terms`
-contain the live product and approved versioned terms URLs. Keep the
-`#licensing` section ID for links from the desktop app.
+The pricing section uses `license_price` in `data/downloads.toml`. Once the
+verified managed build is the latest public release and checkout is ready,
+set `license_product` to the Ko-fi listing, `trial_terms` to the approved
+versioned terms URL and `license_origin` to the licence service HTTPS origin.
+These three values switch the page from the current noncommercial download
+to the managed trial. The purchase button opens the licence account so
+buyers can claim any offer and start a checkout that Raqsh can fulfil
+automatically. Set the service's `RAQSH_KOFI_URL` to the same product URL
+and verify a real payment through the Ko-fi webhook before enabling these
+website links.
+Keep the `#licensing` and `#pricing` anchors for existing links.
 
 ## Linux downloads
 

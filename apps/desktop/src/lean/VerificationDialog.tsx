@@ -9,11 +9,12 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-export default function VerificationDialog({ scope, card, cards, boardTitle, onClose }: {
+export default function VerificationDialog({ scope, card, cards, boardTitle, readOnly, onClose }: {
   scope: Scope;
   card?: Card;
   cards: readonly Card[];
   boardTitle: string;
+  readOnly: boolean;
   onClose: () => void;
 }) {
   const [records, setRecords] = useState<CardVerification[]>();
@@ -115,11 +116,11 @@ export default function VerificationDialog({ scope, card, cards, boardTitle, onC
           <div>
             {record.check.reference && <button type="button" disabled={busy} onClick={() => void perform(() =>
               invoke("open_verification_reference", { scope, id: record.id }))}>Open reference</button>}
-            <button type="button" disabled={busy} onClick={() => remove(record)}>Remove check</button>
+            {!readOnly && <button type="button" disabled={busy} onClick={() => remove(record)}>Remove check</button>}
           </div>
         </li>
       )}</ul>}
-      <form className="lean-edit" onSubmit={save}>
+      {!readOnly && <form className="lean-edit" onSubmit={save}>
         <label>Check<input name="title" dir="auto" required readOnly={busy} maxLength={512} placeholder="Fresh Linux install" /></label>
         <div className="edit-fields">
           <label>Result<select value={result} disabled={busy} onChange={(event) => setResult(event.currentTarget.value as VerificationDraft["result"])}>
@@ -129,7 +130,7 @@ export default function VerificationDialog({ scope, card, cards, boardTitle, onC
         </div>
         <label>Reference URL<input name="reference" type="url" readOnly={busy} maxLength={2048} placeholder="https://…" /></label>
         <div className="dialog-actions"><button type="submit" disabled={busy}>Record check</button></div>
-      </form>
+      </form>}
     </>}
     {summary && <textarea className="verification-preview" ref={preview} aria-label="Markdown review summary"
       dir="auto" rows={14} readOnly value={summary} />}

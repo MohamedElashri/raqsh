@@ -4,6 +4,7 @@
 {{ $installer := absURL $downloads.installer }}
 {{ $checksum := printf "%s/download/%s" $downloads.releases $downloads.checksums }}
 {{ $license := printf "%s/blob/main/LICENSE" $downloads.source }}
+{{ $trialLive := and $downloads.license_product $downloads.trial_terms $downloads.license_origin }}
 {{ $example := asset "examples/raqsh-release-board.raqsh" }}
 <main id="main" tabindex="-1">
   <section class="hero wrap" aria-labelledby="hero-title">
@@ -15,9 +16,10 @@
       <div class="hero-summary">
         <p class="lede">Review task dependencies, sketch changes, and send feedback to Codex or Claude Code from the same board.</p>
         <div class="hero-actions">
-          <a class="button button-primary" href="#download">Download free edition</a>
-          <a class="button button-secondary" href="#pricing">See pricing</a>
+          <a class="button button-primary" href="#download">{{ if $trialLive }}Download Raqsh{{ else }}Download current release{{ end }}</a>
+          <a class="button button-secondary" href="#licensing">Trial and pricing</a>
         </div>
+        <p class="hero-offer">{{ if not $trialLive }}Planned {{ end }}28-day trial · {{ $downloads.license_price }} USD one-time licence</p>
         <p class="platforms">macOS (Apple silicon + Intel) · Ubuntu / Debian · Fedora</p>
       </div>
     </div>
@@ -137,45 +139,74 @@
   <section id="licensing" class="section tinted pricing" aria-labelledby="pricing">
     <div class="wrap">
       <div class="section-intro section-split">
-        <h2 id="pricing">Pricing</h2>
-        <p class="lede">Both editions include the same board and agent features on macOS and Linux.</p>
+        <h2 id="pricing">Trial and pricing</h2>
+        <p class="lede">{{ if $trialLive }}Try every feature for 28 days. Buy a licence once to keep editing on up to three devices.{{ else }}The full trial and one-time licence are planned for a future release. <a href="#download">Download the current noncommercial release</a>.{{ end }}</p>
       </div>
       <ul class="pricing-options">
         <li class="price-card">
-          <h3>Personal and noncommercial</h3>
-          <p class="price"><strong>Free</strong></p>
-          <p class="price-detail">For personal and other uses permitted by the <a href="{{ $license }}">PolyForm Noncommercial License 1.0.0</a>.</p>
-          <div class="price-action">
-            <a class="button button-secondary" href="#download">Download free edition</a>
-          </div>
+          <h3>Free trial</h3>
+          <p class="price"><strong>28 days</strong></p>
+          <ul class="licence-benefits">
+            <li>Starts when you first activate online.</li>
+            <li>Use the same trial on up to three registered devices.</li>
+            <li>Edit offline for up to seven days at a time, through the trial deadline.</li>
+          </ul>
+          {{ if $trialLive }}<div class="price-action"><a class="button button-secondary" href="#download">Download the trial</a></div>{{ end }}
         </li>
         <li class="price-card price-card-commercial">
-          <h3>Commercial</h3>
-          <p class="price"><strong>{{ $downloads.commercial_price }}</strong> <span>USD once per person</span></p>
-          <p class="price-detail">For commercial use on up to five computers you own. Each user needs their own license.</p>
+          <h3>Individual licence</h3>
+          <p class="price"><strong>{{ $downloads.license_price }}</strong> <span>USD once per person</span></p>
+          <ul class="licence-benefits">
+            <li>For personal and work projects, including on work computers.</li>
+            <li>Keep the same three device slots when you upgrade.</li>
+            <li>Renew online for up to 30 days of offline editing at a time.</li>
+          </ul>
+          {{ if $trialLive }}
           <div class="price-action">
-            {{ if and $downloads.commercial_product $downloads.commercial_terms }}
-            <a class="button button-primary" href="{{ $downloads.commercial_product }}">Buy on Ko-fi</a>
-            <a href="{{ $downloads.commercial_terms }}">Commercial license terms</a>
-            {{ else }}
-            <p>Coming to Ko-fi</p>
-            {{ end }}
+            <a class="button button-primary" href="{{ $downloads.license_origin }}/account">Open licence account</a>
+            <a href="#licence-setup">How to buy</a>
           </div>
+          {{ end }}
         </li>
       </ul>
-      <p class="pricing-terms"><a href="{{ relURL "/eula/" }}">End User Licence Agreement</a></p>
+      <p class="pricing-note">After the trial, you can still open and export your boards. A revoked device counts toward the limit until its offline editing access expires. For a paid licence, that can take up to 30 days.</p>
+      <section class="licence-flow" id="licence-setup" aria-labelledby="licence-setup-title">
+        <h3 id="licence-setup-title">How activation and purchase {{ if $trialLive }}work{{ else }}will work{{ end }}</h3>
+        <ol class="workflow-steps">
+          <li>
+            <h4>Activate your device</h4>
+            <p>In Raqsh, open <strong>Settings → About → Licence</strong> and choose <strong>Activate this device</strong>. Sign in and confirm the matching code in your browser.</p>
+          </li>
+          <li>
+            <h4>Buy through Ko-fi</h4>
+            <p>Open <strong>Manage devices and purchase</strong> in Raqsh. Start checkout there and use the same email at Ko-fi that you used to sign in to Raqsh. Claim any offer code before checkout.</p>
+          </li>
+          <li>
+            <h4>Return to Raqsh</h4>
+            <p>Your licence account updates automatically when Ko-fi confirms payment. Return to Raqsh to keep editing. If needed, choose <strong>Renew licence</strong> in the app.</p>
+          </li>
+        </ol>
+      </section>
+      <ul class="resource-links download-links">
+        <li><a href="{{ relURL "/eula/" }}">End User Licence Agreement</a></li>
+        {{ if $trialLive }}
+        <li><a href="{{ $downloads.trial_terms }}">Trial and licence terms</a></li>
+        <li><a href="{{ $downloads.license_origin }}/privacy">Licence privacy</a></li>
+        {{ end }}
+      </ul>
     </div>
   </section>
 
   <section id="download" class="section" aria-labelledby="download-title">
     <div id="install" class="wrap">
       <div class="section-intro">
-        <h2 id="download-title">Get Raqsh for your desktop.</h2>
-        <p class="lede">Install the free noncommercial edition on macOS or <span class="platform-name">x86-64 Linux</span>. <a href="#package-downloads">Browse packages</a></p>
+        <h2 id="download-title">{{ if $trialLive }}Download Raqsh{{ else }}Download the current release{{ end }}</h2>
+        <p class="lede">Install Raqsh on macOS or <span class="platform-name">x86-64 Linux</span>. <a href="#package-downloads">Browse packages</a></p>
+        <p class="download-availability">{{ if $trialLive }}One download serves both the trial and paid licence. <a href="#licence-setup">Activate your device after installing</a>.{{ else }}This release is available under the <a href="{{ $license }}">PolyForm Noncommercial licence</a>.{{ end }}</p>
       </div>
       <div class="install-secondary">
         <div class="terminal" data-installer>
-          <h3>Install for your account</h3>
+          <h3>Install in your home folder</h3>
           <p>The installer verifies the release checksum and installs to <code>~/Applications</code> on macOS or <code>~/.local</code> on Linux. Run it as your regular user.</p>
           <div class="install-box">
             <div class="install-tools" hidden>
@@ -211,9 +242,13 @@
           <details id="macos-first-launch">
             <summary>macOS first launch</summary>
             <div class="disclosure-body">
-              <p>Unzip the download and move Raqsh to Applications. The app is ad hoc signed, and Gatekeeper may block it because Apple hasn’t notarized it.</p>
+              <p>Unzip the download and move Raqsh to Applications.{{ if not $trialLive }} The app is ad hoc signed, and Gatekeeper may block it because Apple hasn’t notarized it.{{ end }}</p>
+              {{ if $trialLive }}
+              <p>For a manual download, verify the ZIP against <a href="{{ $checksum }}">SHA256SUMS</a> from the same release.</p>
+              {{ else }}
               <p>If you downloaded the ZIP manually, verify it against <a href="{{ $checksum }}">SHA256SUMS</a> from the same release before removing quarantine. The shell installer verifies the download and installs Raqsh in <code>~/Applications</code>.</p>
               <p>If Gatekeeper blocks the verified app, type <code>xattr -dr com.apple.quarantine</code> followed by a space in Terminal. Drag your installed copy of Raqsh from Finder into Terminal to add its path, then press Return.</p>
+              {{ end }}
             </div>
           </details>
         </div>
@@ -234,7 +269,8 @@
         <ul class="resource-links download-links">
           <li><a href="{{ $checksum }}">SHA256SUMS</a></li>
           <li><a href="{{ $downloads.releases }}">Release notes and assets</a></li>
-          <li><a href="{{ $license }}">PolyForm Noncommercial license</a></li>
+          {{ if $trialLive }}<li><a href="{{ $downloads.trial_terms }}">Trial and licence terms</a></li>
+          {{ else }}<li><a href="{{ $license }}">PolyForm Noncommercial licence for the current release</a></li>{{ end }}
           <li><a href="{{ $example }}" download>Download example board</a></li>
         </ul>
       </div>
@@ -246,24 +282,32 @@
       <h2 id="faq-title" class="section-intro">Frequently asked questions</h2>
       <div class="faq-list">
         <div class="faq-group">
+          <h3>{{ if $trialLive }}Trial and licence{{ else }}Upcoming trial and licence{{ end }}</h3>
           <details>
-            <summary>Is Raqsh free for personal use?</summary>
-            <p class="disclosure-body">Yes. Raqsh is free for personal use and other uses permitted by the PolyForm Noncommercial License 1.0.0. Both editions include the same features. <a href="{{ $license }}">Read the licence</a></p>
+            <summary>What happens after the trial?</summary>
+            <p class="disclosure-body">When the trial ends, you can still open and export existing boards. After buying a licence, select <strong>Renew licence</strong> once your order is verified. Editing resumes in the same app.</p>
           </details>
           <details>
-            <summary>When do I need a commercial licence?</summary>
-            <p class="disclosure-body">You need one if you use Raqsh for commercial work outside the permissions of the free licence, such as planning paid client projects or developing a commercial product.</p>
+            <summary>Will reinstalling or adding a device restart my trial?</summary>
+            <p class="disclosure-body">Your trial deadline belongs to your verified account and applies to all your registered devices. A reinstall that retains the installation key reuses its slot.</p>
+          </details>
+          {{ if $trialLive }}
+          <details>
+            <summary>Where do I enter an offer code?</summary>
+            <p class="disclosure-body">Enter it in your <a href="{{ $downloads.license_origin }}/account">licence account</a>. If the offer changes your editing access, choose <strong>Renew licence</strong> in the app.</p>
           </details>
           <details>
-            <summary>How much does a commercial licence cost?</summary>
-            <p class="disclosure-body">It’s a one-time payment of <strong>{{ $downloads.commercial_price }} USD per person</strong>. Each licence covers one person on up to <strong>five computers they own</strong>, across macOS and Linux. Each user needs their own licence. <a href="#licensing">Pricing and Ko-fi availability</a></p>
+            <summary>What if I paid with a different email?</summary>
+            <p class="disclosure-body">Contact the support address on your Ko-fi receipt with your Ko-fi order reference and your Raqsh account reference. You can find the latter in your <a href="{{ $downloads.license_origin }}/account">licence account</a>.</p>
           </details>
+          {{ end }}
           <details>
-            <summary>Do you offer volume licensing for teams?</summary>
-            <p class="disclosure-body">For multiple users or deployment on company-owned computers, email <a href="mailto:mail@elashri.com">mail@elashri.com</a> with the number of people who need access.</p>
+            <summary>How do I replace a registered device?</summary>
+            <p class="disclosure-body">Revoke the old device in your licence account. It stops receiving renewals immediately. Its slot becomes available when its offline editing access expires, and your account shows the date.</p>
           </details>
         </div>
         <div class="faq-group">
+          <h3>Using Raqsh</h3>
           <details>
             <summary>How do I get started?</summary>
             <p class="disclosure-body">Open a project folder, create a board, and press <strong>N</strong> to add your first card. You can sketch ideas, connect tasks, and track progress on the same board.</p>
@@ -274,12 +318,18 @@
           </details>
           <details>
             <summary>Where are my boards stored?</summary>
-            <p class="disclosure-body">Raqsh stores boards on your device and works offline without a Raqsh account. If you pair an agent, it can access the boards you grant it access to, and its client may send requests to its own provider.</p>
+            <p class="disclosure-body">Raqsh stores boards on your device. {{ if $trialLive }}Your licence account is used for activation and renewal. <a href="{{ $downloads.license_origin }}/privacy">Licence privacy</a>{{ else }}The current release works offline without a licence account.{{ end }} If you pair an agent, it can access the boards you grant it access to, and its client may send requests to its own provider.</p>
           </details>
           <details>
             <summary>Which platforms are supported?</summary>
             <p class="disclosure-body">Raqsh runs on Apple silicon and Intel Macs, and on x86-64 Ubuntu, Debian, and Fedora. Windows isn’t supported yet, but it’s on the roadmap. <a href="#download">Downloads and installation instructions</a></p>
           </details>
+          {{ if not $trialLive }}
+          <details>
+            <summary>Which terms apply to the current download?</summary>
+            <p class="disclosure-body">The current release is available under the PolyForm Noncommercial License 1.0.0. <a href="{{ $license }}">Read the licence</a></p>
+          </details>
+          {{ end }}
         </div>
       </div>
     </div>

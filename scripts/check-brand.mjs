@@ -18,17 +18,17 @@ try {
   const editionPath = join(renamedSources, "edition.json");
   const licensePath = join(renamedSources, "COMMERCIAL-LICENSE.txt");
   writeFileSync(editionPath, '{"id":"invalid"}');
-  assert.throws(() => readEdition(renamedSources), /Edition must be noncommercial or commercial/);
+  assert.throws(() => readEdition(renamedSources, {}), /Edition must be noncommercial or commercial/);
   writeFileSync(editionPath, '{"id":"commercial"}');
-  assert.throws(() => readEdition(renamedSources), { code: "ENOENT" });
+  assert.throws(() => readEdition(renamedSources, {}), { code: "ENOENT" });
   writeFileSync(licensePath, "\n");
-  assert.throws(() => readEdition(renamedSources), /edition license is empty/);
+  assert.throws(() => readEdition(renamedSources, {}), /edition license is empty/);
   writeFileSync(licensePath, "Commercial build test fixture\n");
 
   const original = join(scratch, "original");
   const renamed = join(scratch, "renamed");
   await generateBrand(sources, original);
-  await generateBrand(renamedSources, renamed);
+  await generateBrand(renamedSources, renamed, {});
 
   const config = (path) => JSON.parse(readFileSync(join(path, "src-tauri/tauri.conf.json"), "utf8"));
   assert.equal(config(original).app.windows[0].title, brand.displayName);
@@ -54,6 +54,35 @@ try {
   for (const icon of config(original).bundle.icon) {
     assert.notDeepEqual(readFileSync(join(original, "src-tauri", icon)), readFileSync(join(renamed, "src-tauri", icon)));
   }
+  writeFileSync(editionPath, '{"id":"noncommercial"}');
+  const terms = join(renamedSources, "TRIAL-TERMS.txt");
+  const publicKey = Buffer.concat([Buffer.from("Ed"), Buffer.alloc(40, 1)]).toString("base64");
+  const trialConfig = { RAQSH_LICENSE_PUBLIC_KEY: publicKey, RAQSH_TRIAL_TERMS_FILE: terms };
+  assert.throws(() => readEdition(renamedSources, trialConfig), { code: "ENOENT" });
+  writeFileSync(terms, "Trial build test fixture\n");
+  assert.throws(() => readEdition(renamedSources, {}), /require the licence service/);
+  assert.throws(() => readEdition(renamedSources, { ...trialConfig, RAQSH_LICENSE_PUBLIC_KEY: "invalid" }), /require a Minisign public key/);
+  const trial = join(scratch, "trial");
+  await generateBrand(renamedSources, trial, trialConfig);
+  assert.equal(config(trial).identifier, config(original).identifier);
+  assert.equal(config(trial).bundle.license, "LicenseRef-Raqsh-Trial");
+  assert.equal(config(trial).plugins.updater.endpoints.length, 1);
+  assert.equal(readFileSync(join(trial, "src-tauri/generated/edition"), "utf8"), "trial");
+  assert.equal(readFileSync(join(trial, "src-tauri/generated/license-public-key"), "utf8"), publicKey);
+  assert.equal(readFileSync(join(trial, "src-tauri/generated/trial-days"), "utf8"), "28");
+  assert.equal(readFileSync(join(trial, "src-tauri/generated/Raqsh-LICENSE.txt"), "utf8"), "Trial build test fixture\n");
+  assert.match(readFileSync(join(trial, "src/generated/edition.ts"), "utf8"), /"trialDays": 28/);
+  const managed = join(scratch, "managed");
+  const grantKeys = [Buffer.alloc(32, 7).toString("base64url")];
+  const managedConfig = { RAQSH_LICENCE_ORIGIN: "https://licence.example.test", RAQSH_GRANT_PUBLIC_KEYS: JSON.stringify(grantKeys) };
+  assert.throws(() => readEdition(renamedSources, { ...managedConfig, RAQSH_LICENCE_ORIGIN: "http://127.0.0.1:8342" }), /canonical HTTPS/);
+  assert.throws(() => readEdition(renamedSources, { ...managedConfig, RAQSH_GRANT_PUBLIC_KEYS: "[]" }), /verification keys/);
+  await generateBrand(renamedSources, managed, managedConfig);
+  assert.equal(config(managed).identifier, config(original).identifier);
+  assert.equal(config(managed).plugins.updater.endpoints.length, 1);
+  assert.equal(readFileSync(join(managed, "src-tauri/generated/edition"), "utf8"), "managed");
+  assert.deepEqual(JSON.parse(readFileSync(join(managed, "src-tauri/generated/licence-service.json"), "utf8")),
+    { origin: managedConfig.RAQSH_LICENCE_ORIGIN, keys: grantKeys });
   console.log("Verified branding, application identity, edition inputs, licenses, and updater configuration.");
 } finally {
   rmSync(scratch, { force: true, recursive: true });

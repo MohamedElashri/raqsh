@@ -290,7 +290,8 @@
       (await waitFor(() => button("About"), "the About entry")).click();
       await waitFor(() => find(".about-brand p")?.textContent.startsWith("Version "), "the local app version");
       const state = find(".about-updates [role=status]").textContent;
-      const commercial = find(".about-brand .edition-label").textContent === "Commercial edition";
+      const trial = !!find(".about-licence");
+      const commercial = find(".about-brand .edition-label")?.textContent === "Commercial edition";
       check(commercial ? state.includes("Ko-fi order") && !button("Check for updates")
         : state.includes("signed release") || (state.includes("contacts GitHub when you check") && button("Check for updates")),
         "About must start in a manual or unavailable update state");
@@ -319,11 +320,11 @@
       const website = find('.about-project-links a[href="https://melashri.net/raqsh/"]');
       check(website, "About must link to the project website");
       const agreement = find('.about-license-summary a[href="https://melashri.net/raqsh/eula/"]');
-      check(agreement?.textContent === "End User Licence Agreement", "About must link to the EULA");
+      if (!trial) check(agreement?.textContent === "End User Licence Agreement", "About must link to the EULA");
       const license = find(".about-credits details");
       license.querySelector("summary").click();
       const licenseText = license.querySelector("pre").textContent;
-      check(license.open && licenseText.includes(commercial ? "Raqsh Commercial License" : "## Distribution License"),
+      check(license.open && (trial ? !!licenseText.trim() : licenseText.includes(commercial ? "Raqsh Commercial License" : "## Distribution License")),
         "The bundled Raqsh license must open without a network request");
       if (commercial) {
         for (const command of ["check_update", "download_update", "install_update", "restart_updated"]) {
@@ -331,6 +332,9 @@
             .then(() => false, (error) => String(error).includes("Ko-fi order"));
           check(refused, `${command} must refuse public updates in the commercial edition`);
         }
+      } else if (trial) {
+        await waitFor(() => find(".about-licence [role=status]")?.textContent.includes("28-day trial"), "the local trial status");
+        check(find('.about-licence a[href="https://melashri.net/raqsh/#licensing"]'), "The trial must link to licensing");
       } else {
         check(find('.about-license-summary a[href="https://melashri.net/raqsh/#licensing"]'),
           "The noncommercial edition must link to licensing");
