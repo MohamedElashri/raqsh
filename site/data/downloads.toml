@@ -1,11 +1,8 @@
-releases = "https://github.com/MohamedElashri/raqsh/releases/latest"
 source = "https://github.com/MohamedElashri/raqsh"
 installer = "install.sh"
 checksums = "SHA256SUMS"
-linux_archive = ""
-commercial_price = "$10"
-commercial_product = ""
-commercial_terms = ""
+license_price = "$10"
+license_product = ""
 
 [[packages]]
 title = "macOS"

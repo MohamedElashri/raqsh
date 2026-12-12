@@ -1,0 +1,10 @@
+services:
+  licensing:
+    secrets: [kofi_webhook_token]
+    environment:
+      RAQSH_KOFI_URL: "${RAQSH_KOFI_URL:?set the published Ko-fi product URL}"
+      RAQSH_KOFI_PRODUCT_CODE: "${RAQSH_KOFI_PRODUCT_CODE:?set the Ko-fi product code}"
+      RAQSH_KOFI_WEBHOOK_TOKEN_FILE: /run/secrets/kofi_webhook_token
+secrets:
+  kofi_webhook_token:
+    file: "${RAQSH_LICENCE_SECRETS_DIR:?set the secret files directory}/kofi-webhook-token"

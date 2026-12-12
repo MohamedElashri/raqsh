@@ -1,10 +1,5 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{
-    fs::File,
-    io::{self, Read},
-    path::Path,
-};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,7 +53,7 @@ impl Default for Preferences {
 
 // Read each stored field independently so an invalid or newer value does not
 // discard the user's other choices. IPC writes still require a valid snapshot.
-fn decode(bytes: &[u8]) -> Preferences {
+pub fn decode(bytes: &[u8]) -> Preferences {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return Preferences::default();
     };
@@ -81,22 +76,6 @@ fn decode(bytes: &[u8]) -> Preferences {
             u32::from(field(&value, "onboardingSeen", false)),
         ),
     }
-}
-
-pub fn read(path: &Path) -> io::Result<Preferences> {
-    const MAX_SIZE: usize = 16 * 1024;
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Preferences::default()),
-        Err(error) => return Err(error),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_SIZE as u64 + 1).read_to_end(&mut bytes)?;
-    Ok(if bytes.len() <= MAX_SIZE {
-        decode(&bytes)
-    } else {
-        Preferences::default()
-    })
 }
 
 #[cfg(test)]

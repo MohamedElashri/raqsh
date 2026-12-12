@@ -275,8 +275,20 @@
 
   async function run() {
     const started = performance.now();
+    if (mode === "updater-reopened") {
+      await waitFor(() => find('[data-editor-ready="true"]'), "the replacement editor");
+      await waitFor(() => find(".lean-card")?.textContent === title, "the card saved before the update");
+      report("pass", { mode });
+      return;
+    }
     if (mode === "about" || mode === "updater") {
-      (await waitFor(() => button("Skip tour"), "the first-run tour")).click();
+      if (mode === "updater") {
+        await waitFor(() => find('[data-editor-ready="true"]'), "the existing board fixture");
+        await createCard();
+        find(".board-header > summary").click();
+      } else {
+        (await waitFor(() => button("Skip tour"), "the first-run tour")).click();
+      }
       (await waitFor(() => button("Settings"), "the Settings entry")).click();
       if (mode === "about") {
         const dark = await waitFor(() => find('input[name="appearance"][value="dark"]:enabled'), "the theme control");
@@ -290,7 +302,8 @@
       (await waitFor(() => button("About"), "the About entry")).click();
       await waitFor(() => find(".about-brand p")?.textContent.startsWith("Version "), "the local app version");
       const state = find(".about-updates [role=status]").textContent;
-      const commercial = find(".about-brand .edition-label").textContent === "Commercial edition";
+      const trial = !!find(".about-licence");
+      const commercial = find(".about-brand .edition-label")?.textContent === "Commercial edition";
       check(commercial ? state.includes("Ko-fi order") && !button("Check for updates")
         : state.includes("signed release") || (state.includes("contacts GitHub when you check") && button("Check for updates")),
         "About must start in a manual or unavailable update state");
@@ -306,6 +319,11 @@
         check(!button("Install update"), "A corrupted package must not be installable");
         button("Download update").click();
         await waitFor(() => button("Install update"), "a verified package");
+        button("Discard download").click();
+        await waitFor(() => button("Check for updates"), "the discarded package to clear");
+        button("Check for updates").click();
+        (await waitFor(() => button("Download update"), "the release after checking again")).click();
+        await waitFor(() => button("Install update"), "the verified replacement download");
         report("updater-downloaded");
         await hold();
         button("Install update").click();
@@ -319,18 +337,21 @@
       const website = find('.about-project-links a[href="https://melashri.net/raqsh/"]');
       check(website, "About must link to the project website");
       const agreement = find('.about-license-summary a[href="https://melashri.net/raqsh/eula/"]');
-      check(agreement?.textContent === "End User Licence Agreement", "About must link to the EULA");
+      if (!trial) check(agreement?.textContent === "End User Licence Agreement", "About must link to the EULA");
       const license = find(".about-credits details");
       license.querySelector("summary").click();
       const licenseText = license.querySelector("pre").textContent;
-      check(license.open && licenseText.includes(commercial ? "Raqsh Commercial License" : "## Distribution License"),
+      check(license.open && (trial ? !!licenseText.trim() : licenseText.includes(commercial ? "Raqsh Commercial License" : "## Distribution License")),
         "The bundled Raqsh license must open without a network request");
       if (commercial) {
-        for (const command of ["check_update", "download_update", "install_update", "restart_updated"]) {
+        for (const command of ["check_update", "download_update", "discard_update", "install_update", "restart_updated"]) {
           const refused = await window.__TAURI_INTERNALS__.invoke(command)
             .then(() => false, (error) => String(error).includes("Ko-fi order"));
           check(refused, `${command} must refuse public updates in the commercial edition`);
         }
+      } else if (trial) {
+        await waitFor(() => find(".about-licence [role=status]")?.textContent.includes("28-day trial"), "the local trial status");
+        check(find('.about-licence a[href="https://melashri.net/raqsh/#licensing"]'), "The trial must link to licensing");
       } else {
         check(find('.about-license-summary a[href="https://melashri.net/raqsh/#licensing"]'),
           "The noncommercial edition must link to licensing");

@@ -1,0 +1,46 @@
+services:
+  licensing:
+    build:
+      context: ../..
+      dockerfile: services/licensing/Dockerfile
+    image: raqsh-licensing:local
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,uid=1000,gid=1000,mode=0700
+    ports:
+      - "127.0.0.1:${RAQSH_LICENCE_HOST_PORT:-8342}:8342"
+    volumes:
+      - ledger:/var/lib/raqsh-licensing
+    secrets: [grant_signer, subject_key, oidc_secret, admin_oidc_secret, admin_subjects]
+    environment:
+      RAQSH_LICENCE_ORIGIN: "${RAQSH_LICENCE_ORIGIN:?set the licence HTTPS origin}"
+      RAQSH_TRUSTED_PROXY: "${RAQSH_TRUSTED_PROXY:-}"
+      RAQSH_LICENCE_SIGNER_FILE: /run/secrets/grant_signer
+      RAQSH_LICENCE_SUBJECT_KEY_FILE: /run/secrets/subject_key
+      RAQSH_OIDC_ISSUER: "${RAQSH_OIDC_ISSUER:?set the customer OIDC issuer}"
+      RAQSH_OIDC_CLIENT_ID: "${RAQSH_OIDC_CLIENT_ID:?set the customer OIDC client ID}"
+      RAQSH_OIDC_SECRET_FILE: /run/secrets/oidc_secret
+      RAQSH_ADMIN_OIDC_ISSUER: "${RAQSH_ADMIN_OIDC_ISSUER:?set the administrator OIDC issuer}"
+      RAQSH_ADMIN_OIDC_CLIENT_ID: "${RAQSH_ADMIN_OIDC_CLIENT_ID:?set the administrator OIDC client ID}"
+      RAQSH_ADMIN_OIDC_SECRET_FILE: /run/secrets/admin_oidc_secret
+      RAQSH_ADMIN_SUBJECTS_FILE: /run/secrets/admin_subjects
+      RAQSH_ADMIN_REQUIRED_ACR: "${RAQSH_ADMIN_REQUIRED_ACR:?set the provider's MFA assurance value}"
+      RAQSH_KOFI_URL: "${RAQSH_KOFI_URL:-}"
+volumes:
+  ledger:
+secrets:
+  grant_signer:
+    file: "${RAQSH_LICENCE_SECRETS_DIR:?set the secret files directory}/grant-signer.pem"
+  subject_key:
+    file: "${RAQSH_LICENCE_SECRETS_DIR:?set the secret files directory}/subject-key"
+  oidc_secret:
+    file: "${RAQSH_LICENCE_SECRETS_DIR:?set the secret files directory}/oidc-secret"
+  admin_oidc_secret:
+    file: "${RAQSH_LICENCE_SECRETS_DIR:?set the secret files directory}/admin-oidc-secret"
+  admin_subjects:
+    file: "${RAQSH_LICENCE_SECRETS_DIR:?set the secret files directory}/admin-subjects.json"

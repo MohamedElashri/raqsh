@@ -1,0 +1,14 @@
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!apps/
+!apps/desktop/
+!apps/desktop/package.json
+!branding/
+!branding/brand.json
+!services/
+!services/licensing/
+!services/licensing/package.json
+!services/licensing/*.mjs
+services/licensing/*.test.mjs

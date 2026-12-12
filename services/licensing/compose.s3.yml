@@ -1,0 +1,38 @@
+services:
+  licensing-backup:
+    image: raqsh-licensing:local
+    pull_policy: never
+    command: ["node", "services/licensing/backup-s3.mjs"]
+    depends_on:
+      licensing:
+        condition: service_healthy
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=${RAQSH_BACKUP_TMPFS_SIZE:-256m},uid=1000,gid=1000,mode=0700
+    volumes:
+      - ledger:/var/lib/raqsh-licensing:ro
+    secrets: [backup_s3_credentials]
+    environment:
+      RAQSH_BACKUP_S3_ENDPOINT: "${RAQSH_BACKUP_S3_ENDPOINT:?set the S3-compatible HTTPS endpoint}"
+      RAQSH_BACKUP_S3_BUCKET: "${RAQSH_BACKUP_S3_BUCKET:?set the private S3 bucket name}"
+      RAQSH_BACKUP_S3_REGION: "${RAQSH_BACKUP_S3_REGION:-us-east-1}"
+      RAQSH_BACKUP_S3_PATH_STYLE: "${RAQSH_BACKUP_S3_PATH_STYLE:-1}"
+      RAQSH_BACKUP_S3_CONDITIONAL_WRITE: "${RAQSH_BACKUP_S3_CONDITIONAL_WRITE:-1}"
+      RAQSH_BACKUP_S3_ENCRYPTION: "${RAQSH_BACKUP_S3_ENCRYPTION:-}"
+      RAQSH_BACKUP_S3_CREDENTIALS_FILE: /run/secrets/backup_s3_credentials
+      RAQSH_BACKUP_S3_PREFIX: "${RAQSH_BACKUP_S3_PREFIX:-raqsh/licensing}"
+      RAQSH_BACKUP_INTERVAL_SECONDS: "${RAQSH_BACKUP_INTERVAL_SECONDS:-3600}"
+    healthcheck:
+      test: ["CMD", "node", "services/licensing/backup-s3.mjs", "health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 3m
+      retries: 3
+secrets:
+  backup_s3_credentials:
+    file: "${RAQSH_BACKUP_S3_CREDENTIALS_FILE:?set the private S3 credentials file path}"

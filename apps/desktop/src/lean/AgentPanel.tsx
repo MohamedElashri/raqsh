@@ -16,7 +16,7 @@ const states: Record<Feedback["state"], string> = {
   queued: "Queued", offered: "Offered to client", acknowledged: "Acknowledged", cancelled: "Cancelled",
 };
 
-export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: () => void }) {
+export default function AgentPanel({ scope, readOnly, onClose }: { scope: Scope; readOnly: boolean; onClose: () => void }) {
   const [bindings, setBindings] = useState<Binding[]>([]);
   const [feedback, setFeedback] = useState<FeedbackList>({ items: [], expanded: false, hasOlder: false });
   const [selected, setSelected] = useState<Id>();
@@ -25,6 +25,7 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
   const [provider, setProvider] = useState<string>();
   const [revoking, setRevoking] = useState<Id>();
   const [message, setMessage] = useState("");
+  const [cleanupWarning, setCleanupWarning] = useState<string | null>(null);
   const [connected, setConnected] = useState("");
   const [busy, setBusy] = useState(false);
   const nextFeedback = useRef<{ id: Id; text: string; binding: Id }>();
@@ -57,6 +58,14 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
     let running = false;
     let needFeedback = false;
     let needBindings = false;
+    let cleanupRead = 0;
+
+    function readCleanup() {
+      const read = ++cleanupRead;
+      void invoke<string | null>("pairing_cleanup_warning").then((value) => {
+        if (alive && read === cleanupRead) setCleanupWarning(value);
+      }).catch((error) => { if (alive) setMessage(String(error)); });
+    }
 
     void invoke<Client[]>("mcp_clients").then((value) => { if (alive) setClients(value); })
       .catch((error) => { if (alive) setMessage(String(error)); });
@@ -91,9 +100,11 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
       needBindings = true;
       schedule();
     });
-    void Promise.all([feedback, clients]).then(() => {
+    const cleanup = listen("board-pairing-cleanup", readCleanup);
+    void Promise.all([feedback, clients, cleanup]).then(() => {
       needBindings = true;
       needFeedback = true;
+      readCleanup();
       schedule();
     }).catch((error) => { if (alive) setMessage(String(error)); });
     return () => {
@@ -102,6 +113,7 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
       clearTimeout(timer);
       void feedback.then((stop) => stop()).catch(() => {});
       void clients.then((stop) => stop()).catch(() => {});
+      void cleanup.then((stop) => stop()).catch(() => {});
     };
   }, [scope, loadFeedback]);
 
@@ -166,7 +178,7 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
   const older = items.at(-1);
   return <aside id="board-agents" className="agent-panel" aria-label="Paired agents">
     <header><h2>Paired agents</h2><button type="button" onClick={onClose}>Close</button></header>
-    <form onSubmit={pair}>
+    {!readOnly && <form onSubmit={pair}>
       <label>Client<select name="provider" value={selectedProvider} onChange={(event) => setProvider(event.target.value)}>
         {clients.map((client) => <option key={client.id} value={client.id} disabled={client.automatic && !client.installed}>
           {client.name}{!client.automatic ? " (manual setup)" : client.installed ? "" : " (not installed)"}
@@ -177,13 +189,13 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
         placeholder={selectedClient?.name ?? "Client name"} /></label>
       <label className="project-grant"><input type="checkbox" name="project" /> Allow access to all boards in this project</label>
       <button type="submit" disabled={busy}>Approve pairing</button>
-    </form>
+    </form>}
     <details className="agent-skill">
       <summary>Raqsh skill</summary>
       <p>Give a paired agent instructions for updating cards and responding to board feedback.</p>
       {selectedClient?.skillPath && <p>Install in this project at <code>{selectedClient.skillPath}</code>.</p>}
       <div className="agent-actions">
-        {selectedClient?.skillPath && <button type="button" disabled={busy} onClick={() => run(async () => {
+        {selectedClient?.skillPath && <button type="button" disabled={busy || readOnly} onClick={() => run(async () => {
           const installed = await invoke<boolean>("install_board_skill", { scope, provider: selectedClient.id });
           setConnected(installed ? "Skill installed. Open a new client session from this project."
             : "A skill file already exists at this path and was kept.");
@@ -210,7 +222,7 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
           onFocus={(event) => event.target.select()} />
         {shownConfig.instructions && <p>For manual cleanup, remove only <code>{shownConfig.server}</code> from the client configuration.</p>}
         <div className="agent-actions">{clients.filter((client) => client.automatic && client.installed).map((client) =>
-          <button key={client.id} type="button" disabled={busy} onClick={() => run(async () => {
+          <button key={client.id} type="button" disabled={busy || readOnly} onClick={() => run(async () => {
             await invoke("connect_client", { scope, binding: binding.id, provider: client.id });
             setConnected(`${client.name} registered. Open a new session to use this pairing.`);
           })}>Connect {client.name}</button>)}</div>
@@ -226,19 +238,23 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
         })}>Revoke pairing</button>
         <button type="button" onClick={() => setRevoking(undefined)}>Keep pairing</button>
       </div>}
-      <form onSubmit={send}>
+      {!readOnly && <form onSubmit={send}>
         <label>Feedback to {binding.label}<textarea name="feedback" dir="auto" required maxLength={2048} /></label>
         <button type="submit" disabled={busy}>Queue feedback</button>
-      </form>
+      </form>}
     </>}
     {message && <output role="alert">{message}</output>}
+    {cleanupWarning && <div>
+      <output role="status">{cleanupWarning}</output>
+      <button type="button" disabled={busy} onClick={() => run(() => invoke("retry_pairing_cleanup"))}>Retry pairing cleanup</button>
+    </div>}
     {connected && <output role="status">{connected}</output>}
     {items.length > 0 && <ol aria-label="Board feedback">
       {items.map((item) => <li key={item.id}>
         <small>{bindings.find((client) => client.id === item.bindingId)?.label ?? "Previous pairing"} · {states[item.state]}</small>
         <p dir="auto">{item.text}</p>
         {item.response && <p dir="auto"><strong>Agent response </strong>{item.response}</p>}
-        {item.state === "queued" && <button type="button" disabled={busy} onClick={() => run(async () => {
+        {(item.state === "queued" || (item.state === "acknowledged" && !item.response)) && <button type="button" disabled={busy} onClick={() => run(async () => {
           await invoke("cancel_feedback", { scope, id: item.id });
           setFeedback((current) => ({ ...current, items: current.items.map((entry) =>
             entry.id === item.id ? { ...entry, state: "cancelled" } : entry) }));

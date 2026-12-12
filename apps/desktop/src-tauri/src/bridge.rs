@@ -90,22 +90,26 @@ async fn exchange(app: AppHandle, mut stream: UnixStream) -> io::Result<()> {
     let state = app.state::<Desktop>();
     let result = match timeout(
         IO_TIMEOUT,
-        state.call(move |store| {
-            let result = store.bridge(request).map(|(value, update)| {
-                match update {
-                    Some(BoardUpdate::Revision { scope, revision }) => {
-                        let _ = events.emit_to("main", "board-remote-revision", (scope, revision));
+        state.call_with_licence(move |store, licensing| {
+            let result = store
+                .bridge_with_edit_check(request, || licensing.check_edit())
+                .map(|(value, update)| {
+                    match update {
+                        Some(BoardUpdate::Revision { scope, revision }) => {
+                            let _ =
+                                events.emit_to("main", "board-remote-revision", (scope, revision));
+                        }
+                        Some(BoardUpdate::Feedback(board)) => {
+                            let _ = events.emit_to("main", "board-feedback-changed", board);
+                        }
+                        Some(BoardUpdate::Bindings) => {
+                            let _ = events.emit_to("main", "board-bindings-changed", ());
+                            crate::commands::schedule_pairing_cleanup(events.clone());
+                        }
+                        None => {}
                     }
-                    Some(BoardUpdate::Feedback(board)) => {
-                        let _ = events.emit_to("main", "board-feedback-changed", board);
-                    }
-                    Some(BoardUpdate::Bindings) => {
-                        let _ = events.emit_to("main", "board-bindings-changed", ());
-                    }
-                    None => {}
-                }
-                value
-            });
+                    value
+                });
             Ok(result)
         }),
     )

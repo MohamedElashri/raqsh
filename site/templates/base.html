@@ -32,10 +32,12 @@
         <img src="{{ asset "images/raqsh-mark.png" }}" alt="" width="28" height="28"> {{ .Config.Title }}
       </a>
       <nav aria-label="Footer">
+        <a href="{{ relURL "/#licensing" }}">Trial and pricing</a>
         <a href="{{ .Data.downloads.source }}">GitHub</a>
-        <a href="{{ .Data.downloads.releases }}">Releases</a>
+        <a href="{{ .Data.downloads.source }}/releases/tag/{{ .Data.release.tag }}">Releases</a>
         <a href="{{ .Data.downloads.source }}/issues">Issues</a>
-        <a href="{{ relURL "/eula/" }}">End User Licence Agreement</a>
+        <a href="{{ relURL "/eula/" }}">Licence terms</a>
+        <a href="{{ relURL "/privacy/" }}">Privacy</a>
       </nav>
     </div>
   </footer>

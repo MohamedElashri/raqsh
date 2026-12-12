@@ -30,12 +30,14 @@ export type ExcalidrawScene = {
   version: 1; elements: readonly ExcalidrawElement[]; files: BinaryFiles; background: string; gridSize: number | null;
 };
 export type Drawing = { strokes: Stroke[]; labels: Label[]; arrows: Arrow[]; excalidraw?: ExcalidrawScene };
-export type OpenBoard = { board: BoardInfo; scope: Scope; nodes: Card[]; edges: Edge[]; drawing: Drawing };
+export type OpenBoard = { board: BoardInfo; scope: Scope; nodes: Card[]; edges: Edge[]; drawing: Drawing;
+  drawingGeneration?: number; drawingRepaired?: boolean };
 export type Change =
   | { type: "setNode"; node: Card } | { type: "removeNode"; id: Id }
   | { type: "setEdge"; edge: Edge } | { type: "removeEdge"; id: Id };
 export type Operation = { id: Id; expectedRevision: number; changes: Change[] };
-export type Receipt = { revision: number; changes: Change[]; inverse: Change[]; committedAt: number; reducerMicros: number };
+export type Receipt = { revision: number; drawingRevision?: number; changes: Change[]; inverse: Change[]; undoProof: number[];
+  committedAt: number; reducerMicros: number };
 
 export function id(): Id {
   const bytes = crypto.getRandomValues(new Uint8Array(16));

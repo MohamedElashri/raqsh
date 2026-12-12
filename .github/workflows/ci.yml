@@ -29,6 +29,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - name: Scan the frontend lockfile
+        run: |
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          pnpm audit
+      - name: Scan the Rust lockfile
+        if: ${{ !cancelled() }}
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit
+
   verify:
     name: Verify (${{ matrix.os }})
     strategy:
@@ -61,6 +81,12 @@ jobs:
       - name: Build the Linux desktop and MCP helper
         if: runner.os == 'Linux'
         run: pnpm desktop:build
+      - name: Run native Linux recovery checks
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb xauth webkit2gtk-driver dbus-daemon
+          cargo install tauri-driver --version 2.1.0 --locked
+          xvfb-run -a dbus-run-session -- python3 bench/scripts/linux-recovery.py target/release/raqsh
       - name: Build and verify the native app bundle
         if: runner.os == 'macOS'
         env:

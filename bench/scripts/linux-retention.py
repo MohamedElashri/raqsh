@@ -2,7 +2,6 @@
 """Measure closed-board process memory and collectability of editor nodes."""
 
 import argparse
-from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +22,7 @@ def main():
     checkpoints = []
     opener = ".board-link" if settings.persisted else ".board-picker button"
     args = ("--fixture=normal",) if settings.persisted else ("--phase-zero-probe",)
-    with (isolated_library() if settings.persisted else nullcontext()), webdriver() as (launch, parent):
+    with isolated_library(), webdriver() as (launch, parent):
         with launch(settings.binary, args) as session:
             pid, _ = wait_until(lambda: process_birth(parent, settings.binary), "owned desktop")
             if not settings.persisted:

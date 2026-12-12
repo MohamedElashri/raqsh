@@ -33,19 +33,17 @@ export function toggleTarget(selection: Selection, target: Target, extend: boole
   return next;
 }
 
-export function removeSelection(board: Board, selection: Selection): BoardEdit {
-  const changes: Change[] = [];
+export function removeObjects(board: Board, selection: Pick<Selection, "cards" | "edges">): Change[] {
+  const changes: Change[] = [...selection.cards].map((id) => ({ type: "removeNode", id }));
   for (const edge of board.edges) {
-    if (selection.edges.has(edge.id) || selection.cards.has(edge.from) || selection.cards.has(edge.to)) {
+    if (selection.edges.has(edge.id) && !selection.cards.has(edge.from) && !selection.cards.has(edge.to)) {
       changes.push({ type: "removeEdge", id: edge.id });
     }
   }
-  for (const card of board.nodes) {
-    if (selection.cards.has(card.id)) changes.push({ type: "removeNode", id: card.id });
-    else if (card.parent && selection.cards.has(card.parent)) {
-      changes.push({ type: "setNode", node: { ...card, parent: null } });
-    }
-  }
+  return changes;
+}
+
+export function removedMarks(board: Board, selection: Selection): MarkChange[] {
   const marks: MarkChange[] = [];
   for (const kind of drawingKinds) {
     for (let index = board[kind].length - 1; index >= 0; index--) {
@@ -53,7 +51,7 @@ export function removeSelection(board: Board, selection: Selection): BoardEdit {
       if (selection.marks.has(mark)) marks.push({ kind, index, before: mark });
     }
   }
-  return { changes, marks };
+  return marks;
 }
 
 export function applyMarks(drawing: Drawing, changes: readonly MarkChange[]) {

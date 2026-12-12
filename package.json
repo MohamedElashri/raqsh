@@ -12,7 +12,7 @@
     "desktop:build": "pnpm brand:generate && pnpm --filter raqsh-desktop exec tauri build --no-bundle -- --locked && cargo build --release --locked -p raqsh-mcp",
     "desktop:bundle": "pnpm brand:generate && bash scripts/bundle-desktop.sh",
     "desktop:check": "pnpm brand:generate && pnpm --filter raqsh-desktop typecheck && cargo check --workspace --locked",
-    "test:unit": "pnpm brand:check && pnpm brand:generate && pnpm --filter raqsh-desktop typecheck && node --test apps/desktop/tests/*.test.mjs && cargo test --workspace --locked",
+    "test:unit": "pnpm brand:check && pnpm brand:generate && pnpm --filter raqsh-desktop typecheck && node --test apps/desktop/tests/*.test.mjs && pnpm --filter raqsh-licensing test && cargo test --workspace --locked",
     "test:macos": "bash scripts/test-macos.sh"
   },
   "devDependencies": {

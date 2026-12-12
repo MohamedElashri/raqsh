@@ -1,6 +1,7 @@
 use crate::{
     board_skill,
     file_dialog::Save,
+    licensing::Licensing,
     mcp_setup,
     preferences::{self, Preferences},
 };
@@ -10,45 +11,57 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
+        Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
+    thread::JoinHandle,
     time::Instant,
 };
 use tauri::{
-    State, WebviewWindow,
+    AppHandle, State, WebviewWindow,
     ipc::{InvokeBody, Request},
 };
 use tokio::sync::oneshot;
 
-type Job = Box<dyn FnOnce(&mut board_store::Result<Store>) + Send>;
-type Reply<T> = Result<T, String>;
+type Job = Box<dyn FnOnce(&mut board_store::Result<Store>, &mut Licensing) + Send>;
+pub(crate) type Reply<T> = Result<T, String>;
 
 pub struct Desktop {
-    queue: SyncSender<Job>,
+    queue: Mutex<Option<SyncSender<Job>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
     library: PathBuf,
-    preferences: tokio::sync::Mutex<()>,
-    mcp_setup: tokio::sync::Mutex<()>,
+    fixture_project: Option<PathBuf>,
+    cleanup_scan: tokio::sync::Mutex<()>,
+    cleanup_warning: std::sync::Mutex<Option<String>>,
     pub permit_close: AtomicBool,
 }
 
 impl Desktop {
-    pub fn start(library: PathBuf) -> std::io::Result<Self> {
+    pub fn start(
+        library: PathBuf,
+        fixture_project: Option<PathBuf>,
+        app: AppHandle,
+    ) -> std::io::Result<Self> {
         let (queue, mailbox) = mpsc::sync_channel::<Job>(8);
         let path = library.join("boards.sqlite3");
-        std::thread::Builder::new()
+        let licence_library = library.clone();
+        let worker = std::thread::Builder::new()
             .name("board-store".into())
             .spawn(move || {
                 let mut store = Store::open(&path);
+                let mut licensing = Licensing::open(licence_library, app);
                 for job in mailbox {
-                    job(&mut store);
+                    job(&mut store, &mut licensing);
                 }
             })?;
         Ok(Self {
-            queue,
+            queue: Mutex::new(Some(queue)),
+            worker: Mutex::new(Some(worker)),
             library,
-            preferences: tokio::sync::Mutex::new(()),
-            mcp_setup: tokio::sync::Mutex::new(()),
+            fixture_project,
+            cleanup_scan: tokio::sync::Mutex::new(()),
+            cleanup_warning: std::sync::Mutex::new(None),
             permit_close: AtomicBool::new(false),
         })
     }
@@ -57,44 +70,83 @@ impl Desktop {
         &self,
         task: impl FnOnce(&mut Store) -> board_store::Result<T> + Send + 'static,
     ) -> Reply<T> {
+        self.call_with_licence(move |store, _| Ok(task(store)?))
+            .await
+    }
+
+    pub(crate) async fn call_edit<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(&mut Store) -> board_store::Result<T> + Send + 'static,
+    ) -> Reply<T> {
+        self.call_with_licence(move |store, licensing| {
+            licensing.check_edit()?;
+            Ok(task(store)?)
+        })
+        .await
+    }
+
+    pub(crate) async fn call_with_licence<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(&mut Store, &mut Licensing) -> board_store::Result<T> + Send + 'static,
+    ) -> Reply<T> {
+        self.dispatch(move |store, licensing| match store {
+            Ok(store) => task(store, licensing).map_err(|error| error.to_string()),
+            Err(error) => Err(format!("Could not open the local board database. {error}")),
+        })
+        .await
+    }
+
+    pub(crate) async fn licence<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(&mut Licensing) -> Reply<T> + Send + 'static,
+    ) -> Reply<T> {
+        self.dispatch(move |_, licensing| task(licensing)).await
+    }
+
+    async fn dispatch<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(&mut board_store::Result<Store>, &mut Licensing) -> Reply<T> + Send + 'static,
+    ) -> Reply<T> {
         let (send, reply) = oneshot::channel();
-        self.queue
-            .try_send(Box::new(move |store| {
-                let result = match store {
-                    Ok(store) => task(store).map_err(|error| error.to_string()),
-                    Err(error) => Err(format!("Could not open the local board database. {error}")),
-                };
-                let _ = send.send(result);
-            }))
-            .map_err(|_| "Board storage is busy. Try again.".to_owned())?;
+        {
+            let queue = self.queue.lock().unwrap();
+            queue
+                .as_ref()
+                .ok_or("Board storage is shutting down.")?
+                .try_send(Box::new(move |store, licensing| {
+                    let _ = send.send(task(store, licensing));
+                }))
+                .map_err(|_| "Board storage is busy. Try again.".to_owned())?;
+        }
         reply
             .await
             .map_err(|_| "Board storage stopped responding.".to_owned())?
+    }
+
+    pub fn shutdown(&self) {
+        drop(self.queue.lock().unwrap().take());
+        if let Some(worker) = self.worker.lock().unwrap().take()
+            && worker.join().is_err()
+        {
+            eprintln!("Raqsh board storage stopped unexpectedly.");
+        }
     }
 }
 
 #[tauri::command]
 pub async fn read_preferences(state: State<'_, Desktop>) -> Reply<Preferences> {
-    let _guard = state.preferences.lock().await;
-    let path = state.library.join("preferences.json");
-    tauri::async_runtime::spawn_blocking(move || preferences::read(&path))
+    state
+        .call(|store| Ok(preferences::decode(&store.read_preferences()?)))
         .await
-        .map_err(|error| error.to_string())?
         .map_err(|error| format!("Could not load preferences. {error}"))
 }
 
 #[tauri::command]
 pub async fn save_preferences(state: State<'_, Desktop>, preferences: Preferences) -> Reply<()> {
-    let _guard = state.preferences.lock().await;
-    let path = state.library.join("preferences.json");
-    tauri::async_runtime::spawn_blocking(move || -> board_store::Result<()> {
-        let bytes = serde_json::to_vec(&preferences)?;
-        write_local_file(&path, &bytes)?;
-        Ok(())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| format!("Could not save preferences. {error}"))
+    state
+        .call(move |store| store.write_preferences(&serde_json::to_vec(&preferences)?))
+        .await
+        .map_err(|error| format!("Could not save preferences. {error}"))
 }
 
 #[tauri::command]
@@ -132,7 +184,7 @@ pub async fn list_boards(
 #[tauri::command]
 pub async fn create_board(state: State<'_, Desktop>, project: Id, title: String) -> Reply<Board> {
     state
-        .call(move |store| store.create_board(project, &title))
+        .call_edit(move |store| store.create_board(project, &title))
         .await
 }
 
@@ -144,15 +196,69 @@ pub async fn rename_board(
     title: String,
 ) -> Reply<Board> {
     state
-        .call(move |store| store.rename_board(project, board, &title))
+        .call_edit(move |store| store.rename_board(project, board, &title))
         .await
 }
 
 #[tauri::command]
-pub async fn delete_board(state: State<'_, Desktop>, project: Id, board: Id) -> Reply<()> {
+pub async fn delete_board(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    project: Id,
+    board: Id,
+) -> Reply<()> {
     state
-        .call(move |store| store.delete_board(project, board))
-        .await
+        .call_edit(move |store| store.delete_board(project, board))
+        .await?;
+    schedule_pairing_cleanup(app);
+    Ok(())
+}
+
+pub(crate) fn schedule_pairing_cleanup(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(retry_pairing_cleanup(app));
+}
+
+#[tauri::command]
+pub fn pairing_cleanup_warning(state: State<'_, Desktop>) -> Option<String> {
+    state.cleanup_warning.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub async fn retry_pairing_cleanup(app: tauri::AppHandle) {
+    use tauri::{Emitter, Manager};
+    let state = app.state::<Desktop>();
+    let _scan = state.cleanup_scan.lock().await;
+    let result = async {
+        let candidates =
+            mcp_setup::local_pairing_ids(&state.library).map_err(|error| error.to_string())?;
+        if candidates.is_empty() {
+            return Ok::<(), String>(());
+        }
+        let inactive = state
+            .call(move |store| store.inactive_pairings(candidates))
+            .await?;
+        let mut first_failure = None;
+        for binding in inactive {
+            if let Err(error) = board_ipc::remove_credential(&state.library, binding) {
+                eprintln!("Raqsh pairing credential cleanup: {error}");
+                first_failure.get_or_insert_with(|| {
+                    format!("Could not remove a local pairing credential. {error}")
+                });
+            }
+            if let Err(error) = mcp_setup::unregister(&state.library, binding).await {
+                eprintln!("Raqsh pairing registration cleanup: {error}");
+                first_failure.get_or_insert(error);
+            }
+        }
+        first_failure.map_or(Ok(()), Err)
+    }
+    .await;
+    let warning = result.err().map(|error| {
+        eprintln!("Raqsh pairing cleanup: {error}");
+        format!("Pairing cleanup is incomplete. {error}")
+    });
+    *state.cleanup_warning.lock().unwrap() = warning;
+    let _ = app.emit_to("main", "board-pairing-cleanup", ());
 }
 
 #[tauri::command]
@@ -167,11 +273,17 @@ pub async fn close_board(state: State<'_, Desktop>, scope: Scope) -> Reply<()> {
     state.call(move |store| store.close_board(scope)).await
 }
 
+#[tauri::command]
+pub async fn board_snapshot(state: State<'_, Desktop>, scope: Scope) -> Reply<OpenBoard> {
+    state.call(move |store| store.board_snapshot(scope)).await
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperationResponse {
     #[serde(flatten)]
     receipt: board_domain::Receipt,
+    undo_proof: [u8; 32],
     queue_micros: u64,
     storage_micros: u64,
     sqlite_commit_micros: u64,
@@ -182,21 +294,31 @@ pub async fn apply_operation(
     state: State<'_, Desktop>,
     scope: Scope,
     operation: Operation,
-) -> Reply<OperationResponse> {
+    edit: Option<board_store::DesktopEdit>,
+) -> Result<OperationResponse, board_ipc::Failure> {
     let queued = Instant::now();
     state
-        .call(move |store| {
+        .call_with_licence(move |store, licensing| {
+            if let Err(error) = licensing.check_edit() {
+                return Ok(Err(board_ipc::Failure::new("licence_required", error)));
+            }
             let start = Instant::now();
             let queue_micros = (start - queued).as_micros() as u64;
-            let (receipt, sqlite_commit_micros) = store.apply_timed(scope, operation)?;
-            Ok(OperationResponse {
-                receipt,
-                queue_micros,
-                storage_micros: start.elapsed().as_micros() as u64,
-                sqlite_commit_micros,
-            })
+            Ok(store
+                .apply_desktop(scope, operation, edit.unwrap_or_default())
+                .map(
+                    |(receipt, sqlite_commit_micros, undo_proof)| OperationResponse {
+                        receipt,
+                        undo_proof,
+                        queue_micros,
+                        storage_micros: start.elapsed().as_micros() as u64,
+                        sqlite_commit_micros,
+                    },
+                )
+                .map_err(board_store::bridge::map_failure))
         })
         .await
+        .map_err(|error| board_ipc::Failure::new("transport", error))?
 }
 
 #[tauri::command]
@@ -206,10 +328,29 @@ pub async fn save_drawing(
     expected: u64,
     generation: u64,
     drawing: Drawing,
-) -> Reply<u64> {
+) -> Result<u64, board_ipc::Failure> {
     state
-        .call(move |store| store.save_drawing(scope, expected, generation, drawing))
+        .call_with_licence(move |store, licensing| {
+            if let Err(error) = licensing.check_edit() {
+                return Ok(Err(board_ipc::Failure::new("licence_required", error)));
+            }
+            Ok(store
+                .save_drawing(scope, expected, generation, drawing)
+                .map_err(board_store::bridge::map_failure))
+        })
         .await
+        .map_err(|error| board_ipc::Failure::new("transport", error))?
+}
+
+#[tauri::command]
+pub async fn inspect_scene_image(mime: String, data: String) -> Reply<(usize, usize)> {
+    tauri::async_runtime::spawn_blocking(move || {
+        board_domain::scene::validate_image(&mime, &data)
+            .map(|size| (size.width, size.height))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -260,7 +401,7 @@ async fn save_board_file(
     .await
 }
 
-async fn save_file(window: WebviewWindow, save: Save, data: Vec<u8>) -> Reply<bool> {
+pub(crate) async fn save_file(window: WebviewWindow, save: Save, data: Vec<u8>) -> Reply<bool> {
     let Some(destination) = crate::file_dialog::choose(window, Some(save)).await? else {
         return Ok(false);
     };
@@ -271,7 +412,7 @@ async fn save_file(window: WebviewWindow, save: Save, data: Vec<u8>) -> Reply<bo
     Ok(true)
 }
 
-fn write_local_file(destination: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_local_file(destination: &Path, data: &[u8]) -> std::io::Result<()> {
     let temporary = destination.with_file_name(format!(".raqsh-{}.tmp", Id::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -295,7 +436,9 @@ pub async fn import_board(state: State<'_, Desktop>, project: Id, input: String)
     if input.len() > board_domain::MAX_DOCUMENT_BYTES {
         return Err("Board file exceeds the 8 MiB limit.".into());
     }
-    state.call(move |store| store.import(project, &input)).await
+    state
+        .call_edit(move |store| store.import(project, &input))
+        .await
 }
 
 #[tauri::command]
@@ -304,17 +447,15 @@ pub async fn open_benchmark(
     fixture: String,
     input: String,
 ) -> Reply<OpenBoard> {
-    let root = std::env::var_os("RAQSH_BENCH_PROJECT")
+    let root = state
+        .fixture_project
+        .clone()
         .ok_or("Benchmark project was not enabled at launch.")?;
-    if !matches!(
-        fixture.as_str(),
-        "empty" | "tiny" | "ordinary" | "normal" | "stress" | "showcase"
-    ) {
+    if !crate::fixtures::supported(&fixture) {
         return Err("Unknown benchmark fixture.".into());
     }
-    let root = PathBuf::from(root);
     state
-        .call(move |store| {
+        .call_edit(move |store| {
             let project = store.add_project(&root)?;
             let board = store
                 .boards(project.id, 0)?
@@ -347,7 +488,10 @@ pub async fn open_about_link(url: String) -> Reply<()> {
     if !links.values().any(|link| link == &url) {
         return Err("This link is unavailable in About.".into());
     }
+    open_web_link(url).await
+}
 
+pub(crate) async fn open_web_link(url: String) -> Reply<()> {
     #[cfg(target_os = "macos")]
     const OPENER: &str = "/usr/bin/open";
     #[cfg(target_os = "linux")]
@@ -376,11 +520,10 @@ pub async fn pair_client(
     project_wide: bool,
     provider: Option<String>,
 ) -> Reply<board_store::bridge::Binding> {
-    let _guard = state.mcp_setup.lock().await;
     let harness = provider.as_deref().map(mcp_setup::named).transpose()?;
     let library = state.library.clone();
     let binding = state
-        .call(move |store| {
+        .call_edit(move |store| {
             let credential = board_ipc::Credential::new()?;
             let binding = store.pair(scope, &label, project_wide, &credential)?;
             if let Err(error) = board_ipc::save_credential(&library, &credential) {
@@ -392,7 +535,13 @@ pub async fn pair_client(
         .await?;
     if let Some(harness) = harness
         && harness.automatic.is_some()
-        && let Err(error) = mcp_setup::configure(&state.library, binding.id, harness).await
+        && let Err(error) = mcp_setup::configure(
+            &state.library,
+            binding.id,
+            harness,
+            confirm_binding(&state, scope, binding.id, true),
+        )
+        .await
     {
         revoke_binding(&state, scope, binding.id).await?;
         return Err(error);
@@ -415,7 +564,7 @@ pub async fn install_board_skill(
         .skill_directory()
         .ok_or("Save SKILL.md to install the skill for this client.")?;
     let root = state
-        .call(move |store| store.open_project_root(scope))
+        .call_edit(move |store| store.open_project_root(scope))
         .await?;
     tauri::async_runtime::spawn_blocking(move || board_skill::install(&root, directory))
         .await
@@ -433,13 +582,24 @@ pub async fn save_board_skill(window: WebviewWindow) -> Reply<bool> {
     save_file(window, save, board_skill::DOCUMENT.to_vec()).await
 }
 
-async fn confirm_binding(state: &Desktop, scope: Scope, binding: Id) -> Reply<()> {
-    let bindings = state.call(move |store| store.bindings(scope)).await?;
-    if bindings.iter().any(|item| item.id == binding) {
-        Ok(())
-    } else {
-        Err("That pairing is no longer available.".into())
-    }
+async fn confirm_binding(
+    state: &Desktop,
+    scope: Scope,
+    binding: Id,
+    require_edit: bool,
+) -> Reply<()> {
+    state
+        .call_with_licence(move |store, licensing| {
+            if require_edit {
+                licensing.check_edit()?;
+            }
+            if store.bindings(scope)?.iter().any(|item| item.id == binding) {
+                Ok(())
+            } else {
+                Err("That pairing is no longer available.".into())
+            }
+        })
+        .await
 }
 
 #[tauri::command]
@@ -449,9 +609,13 @@ pub async fn connect_client(
     binding: Id,
     provider: String,
 ) -> Reply<()> {
-    let _guard = state.mcp_setup.lock().await;
-    confirm_binding(&state, scope, binding).await?;
-    mcp_setup::configure(&state.library, binding, mcp_setup::named(&provider)?).await
+    mcp_setup::configure(
+        &state.library,
+        binding,
+        mcp_setup::named(&provider)?,
+        confirm_binding(&state, scope, binding, true),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -461,7 +625,7 @@ pub async fn client_config(
     binding: Id,
     provider: Option<String>,
 ) -> Reply<mcp_setup::Configuration> {
-    confirm_binding(&state, scope, binding).await?;
+    confirm_binding(&state, scope, binding, false).await?;
     let harness = provider.as_deref().map(mcp_setup::named).transpose()?;
     mcp_setup::configuration(binding, harness)
 }
@@ -476,7 +640,6 @@ pub async fn list_bindings(
 
 #[tauri::command]
 pub async fn revoke_client(state: State<'_, Desktop>, scope: Scope, binding: Id) -> Reply<()> {
-    let _guard = state.mcp_setup.lock().await;
     revoke_binding(&state, scope, binding).await?;
     mcp_setup::unregister(&state.library, binding).await
 }
@@ -501,7 +664,7 @@ pub async fn queue_feedback(
     text: String,
 ) -> Reply<board_store::bridge::Feedback> {
     state
-        .call(move |store| store.queue_feedback(scope, binding, id, &text))
+        .call_edit(move |store| store.queue_feedback(scope, binding, id, &text))
         .await
 }
 

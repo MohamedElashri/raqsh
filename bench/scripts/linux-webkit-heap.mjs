@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -75,10 +75,18 @@ async function inspect(address) {
   }
 }
 
-async function profile(binary, library) {
+async function profile(binary, library, root) {
   const address = `127.0.0.1:${await loopbackPort()}`;
+  await mkdir(root, { mode: 0o700 });
+  const project = join(root, "worktree");
+  const runtime = join(root, "runtime");
+  await Promise.all([mkdir(project), mkdir(runtime, { mode: 0o700 })]);
   const app = spawn(resolve(binary), ["--fixture=normal", "--phase-zero-probe"], {
-    env: { ...process.env, WEBKIT_INSPECTOR_HTTP_SERVER: address, LD_PRELOAD: library },
+    env: {
+      ...process.env, WEBKIT_INSPECTOR_HTTP_SERVER: address, LD_PRELOAD: library,
+      XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"),
+      XDG_CONFIG_HOME: join(root, "config"), RAQSH_BENCH_PROJECT: project, RAQSH_RUNTIME_DIR: runtime,
+    },
     stdio: "ignore",
   });
   let inspector;
@@ -136,8 +144,8 @@ try {
   await promisify(execFile)("cc", ["-shared", "-fPIC", "-o", library, fileURLToPath(new URL("./webkit-inspector.c", import.meta.url)), "-ldl"]);
   const measurements = {
     method: "Loopback-only WebKit Inspector. Inspector snapshots describe live JavaScript allocations and run full collection. Canvas RGBA bytes are nominal dimensions. This diagnostic run is separate from release timing and process memory gates.",
-    excalidraw: await profile(excalidraw, library),
-    canvas2d: await profile(canvas, library),
+    excalidraw: await profile(excalidraw, library, join(scratch, "excalidraw")),
+    canvas2d: await profile(canvas, library, join(scratch, "canvas2d")),
   };
   await writeFile(output, `${JSON.stringify(measurements, null, 2)}\n`);
   console.log(JSON.stringify(measurements, null, 2));

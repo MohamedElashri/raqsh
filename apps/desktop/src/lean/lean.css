@@ -175,6 +175,7 @@
 }
 .lean-presence > span { width: 8px; height: 8px; border: 1px solid currentColor; border-radius: 50%; }
 .lean-presence[aria-expanded="true"], .lean-presence:hover { color: var(--ink); }
+.read-only-card-description { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .board-menu, .lean-shelf, .agent-panel, .lean-status[data-visible="true"] {
   border: 1px solid var(--line);
@@ -191,6 +192,11 @@
   left: 0;
   width: 175px;
   padding: 5px;
+}
+.board-header > .board-menu {
+  max-height: calc(100dvh - var(--inset) - var(--inset) - 50px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .more-tools .board-menu { left: auto; right: 0; }
 .board-menu button, .board-menu .export-menu summary, .lean-shelf button, .agent-panel button {

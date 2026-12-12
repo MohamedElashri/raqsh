@@ -2,6 +2,9 @@
 {{- $title := .Config.Title -}}
 {{- with .Title }}{{ $title = printf "%s | %s" $.Config.Title . }}{{ end -}}
 {{- $description := default .Description .Config.Description -}}
+{{- if and (eq .CurrentURL .HomeURL) .Data.downloads.license_product (eq .Data.release.edition "managed") -}}
+  {{- $description = printf "%s Try it free for 28 days. One %s USD licence covers all your computers." $description .Data.downloads.license_price -}}
+{{- end -}}
 {{- $image := absURL "images/feedback-acknowledged-full.webp" -}}
 {{- $imageAlt := "Raqsh release board showing tasks and acknowledged feedback from Codex." -}}
 <title>{{ $title }}</title>
@@ -36,7 +39,7 @@
   "image" $image
   "applicationCategory" "DeveloperApplication"
   "operatingSystem" "macOS (Apple silicon and Intel), Ubuntu, Debian, Fedora (Linux x86-64)"
-  "installUrl" .Data.downloads.releases
+  "installUrl" (printf "%s/releases/tag/%s" .Data.downloads.source .Data.release.tag)
   "sameAs" .Data.downloads.source -}}
 <script type="application/ld+json">{{ jsonify $app }}</script>
 {{- end }}
