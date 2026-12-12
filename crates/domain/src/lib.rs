@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub use uuid::Uuid as Id;
 
+pub mod scene;
 pub mod verification;
 use verification::{CardVerification, MAX_VERIFICATIONS, VERIFICATION_DOCUMENT_VERSION};
 
@@ -149,6 +150,8 @@ pub struct Operation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Receipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_revision: Option<u64>,
     pub revision: u64,
     pub changes: Vec<Change>,
     pub inverse: Vec<Change>,
@@ -276,12 +279,27 @@ impl Graph {
         current: u64,
         operation: &Operation,
     ) -> Result<(Self, Vec<Change>, Vec<Change>), Error> {
+        self.reduce_bounded(current, operation, MAX_CHANGES)
+    }
+
+    pub fn reduce_desktop(
+        &self,
+        current: u64,
+        operation: &Operation,
+    ) -> Result<(Self, Vec<Change>, Vec<Change>), Error> {
+        self.reduce_bounded(current, operation, MAX_NODES + MAX_EDGES)
+    }
+
+    fn reduce_bounded(
+        &self,
+        current: u64,
+        operation: &Operation,
+        limit: usize,
+    ) -> Result<(Self, Vec<Change>, Vec<Change>), Error> {
         if operation.expected_revision != current {
             return Err(Error::Conflict { current });
         }
-        if operation.id.is_nil()
-            || operation.changes.is_empty()
-            || operation.changes.len() > MAX_CHANGES
+        if operation.id.is_nil() || operation.changes.is_empty() || operation.changes.len() > limit
         {
             return Err(Error::Invalid("Invalid operation ID or batch size."));
         }
@@ -415,7 +433,7 @@ impl ExcalidrawScene {
         let invalid = Error::Invalid("Invalid Excalidraw scene or scene size limit exceeded.");
         if self.version != 1
             || self.elements.len() > 12_000
-            || self.files.len() > 512
+            || self.files.len() > scene::max_scene_files()
             || !(self.background == "transparent"
                 || (self.background.starts_with('#')
                     && matches!(self.background.len(), 4 | 7 | 9)
@@ -437,22 +455,6 @@ impl ExcalidrawScene {
                 || id.starts_with("raqsh-card-")
                 || id.starts_with("raqsh-edge-")
                 || !ids.insert(id)
-                || !matches!(
-                    element["type"].as_str(),
-                    Some(
-                        "rectangle"
-                            | "diamond"
-                            | "ellipse"
-                            | "arrow"
-                            | "line"
-                            | "freedraw"
-                            | "text"
-                            | "image"
-                            | "frame"
-                            | "magicframe"
-                            | "embeddable"
-                    )
-                )
                 || element["isDeleted"].as_bool() != Some(false)
                 || ["x", "y", "width", "height", "angle"].iter().any(|key| {
                     !element[*key]
@@ -462,65 +464,105 @@ impl ExcalidrawScene {
             {
                 return Err(invalid);
             }
-            if let Some(file) = element["fileId"].as_str()
-                && !self.files.contains_key(file)
-            {
-                return Err(invalid);
-            }
         }
+        scene::validate_elements(&self.elements, &self.files, &ids)?;
+        let mut pixels = 0;
+        let mut data_url_bytes = 0;
         for (id, file) in &self.files {
             if !scene_id(id) || file["id"].as_str() != Some(id.as_str()) {
                 return Err(invalid);
             }
-            let Some(
-                mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
-                | "image/avif"),
-            ) = file["mimeType"].as_str()
-            else {
+            let mime = file["mimeType"].as_str().ok_or(scene::INVALID_IMAGE)?;
+            let data = file["dataURL"].as_str().ok_or(scene::INVALID_IMAGE)?;
+            data_url_bytes += data.len();
+            if data_url_bytes > scene::max_scene_data_url_bytes() {
                 return Err(invalid);
-            };
-            let prefix = format!("data:{mime};base64,");
-            if !file["dataURL"]
-                .as_str()
-                .and_then(|data| data.strip_prefix(&prefix))
-                .is_some_and(|encoded| {
-                    !encoded.is_empty()
-                        && encoded.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
-                        })
-                })
-            {
+            }
+            let size = scene::validate_image(mime, data)?;
+            pixels += size.width * size.height;
+            if pixels > scene::max_scene_pixels() {
                 return Err(invalid);
             }
         }
         Ok(())
     }
 
-    fn remap_cards(&mut self, ids: &HashMap<Id, Id>) {
+    fn remap_objects(&mut self, cards: &HashMap<Id, Id>, edges: &HashMap<Id, Id>) {
+        let remap = |target: &str| {
+            for (prefix, ids) in [("raqsh-card-", cards), ("raqsh-edge-", edges)] {
+                if let Some(old) = target.strip_prefix(prefix) {
+                    return Id::parse_str(old)
+                        .ok()
+                        .and_then(|id| ids.get(&id))
+                        .map(|id| format!("{prefix}{id}"));
+                }
+            }
+            Some(target.to_owned())
+        };
         for element in &mut self.elements {
             for property in ["startBinding", "endBinding"] {
-                let binding = &element[property];
-                let Some(id) = binding["elementId"]
-                    .as_str()
-                    .and_then(|id| id.strip_prefix("raqsh-card-"))
-                else {
-                    continue;
-                };
-                let target = Id::parse_str(id).ok().and_then(|id| ids.get(&id));
-                element[property] = match target {
-                    Some(id) => {
-                        let mut binding = binding.clone();
-                        binding["elementId"] = Value::String(format!("raqsh-card-{id}"));
-                        binding
+                if let Some(id) = element[property]["elementId"].as_str() {
+                    if let Some(id) = remap(id) {
+                        element[property]["elementId"] = Value::String(id);
+                    } else {
+                        element[property] = Value::Null;
                     }
-                    None => Value::Null,
-                };
+                }
+            }
+            for property in ["frameId", "containerId"] {
+                if let Some(id) = element[property].as_str() {
+                    element[property] = remap(id).map_or(Value::Null, Value::String);
+                }
+            }
+            if let Some(bindings) = element
+                .get_mut("boundElements")
+                .and_then(Value::as_array_mut)
+            {
+                bindings.retain_mut(|binding| {
+                    let Some(id) = binding["id"].as_str().and_then(remap) else {
+                        return false;
+                    };
+                    binding["id"] = Value::String(id);
+                    true
+                });
+            }
+            if let Some(mut url) = element["link"]
+                .as_str()
+                .and_then(|link| url::Url::parse(link).ok())
+            {
+                let mut query: Vec<_> = url.query_pairs().into_owned().collect();
+                if let Some((_, target)) = query.iter_mut().find(|(key, target)| {
+                    key == "element"
+                        && (target.starts_with("raqsh-card-") || target.starts_with("raqsh-edge-"))
+                }) {
+                    if let Some(id) = remap(target) {
+                        *target = id;
+                        url.query_pairs_mut().clear().extend_pairs(query);
+                        element["link"] = Value::String(url.into());
+                    } else if matches!(
+                        url.host_str(),
+                        Some("localhost" | "tauri.localhost" | "127.0.0.1")
+                    ) {
+                        element["link"] = Value::Null;
+                    }
+                }
             }
         }
     }
 }
 
 impl Drawing {
+    pub fn restore_saved(&mut self) -> Result<bool, Error> {
+        if self.validate().is_ok() {
+            return Ok(false);
+        }
+        if let Some(scene) = &mut self.excalidraw {
+            scene::restore_saved(&mut scene.elements, &mut scene.files);
+        }
+        self.validate()?;
+        Ok(true)
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         if let Some(scene) = &self.excalidraw {
             scene.validate()?;
@@ -600,11 +642,12 @@ impl Document {
             node.revision = 0;
             node.status_source = None;
         }
+        let edge_ids: HashMap<_, _> = graph.edges.keys().map(|&id| (id, Id::new_v4())).collect();
         let edges = graph
             .edges
             .into_values()
             .map(|mut edge| {
-                edge.id = Id::new_v4();
+                edge.id = edge_ids[&edge.id];
                 edge.from = ids[&edge.from];
                 edge.to = ids[&edge.to];
                 edge.revision = 0;
@@ -630,7 +673,7 @@ impl Document {
         }
         let mut drawing = self.drawing;
         if let Some(scene) = &mut drawing.excalidraw {
-            scene.remap_cards(&ids);
+            scene.remap_objects(&ids, &edge_ids);
         }
         for stroke in &mut drawing.strokes {
             stroke.id = Id::new_v4().to_string();

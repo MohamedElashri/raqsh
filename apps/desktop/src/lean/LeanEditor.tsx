@@ -3,10 +3,12 @@ import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type MutableRefObject } from "react";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { id, kinds, makeCard, priorities, statuses, type Card, type Change, type ExcalidrawScene, type Id,
-  type OpenBoard, type Operation, type Point, type Receipt } from "../model";
+  type Drawing, type OpenBoard, type Operation, type Point, type Receipt } from "../model";
 import type { Board, View } from "./board";
 import { Checkpoint, type SaveState } from "./checkpoint";
-import { boundedOffset, duplicateSelection, geometry, movableBounds, removeSelection } from "./editing";
+import { boundImageHistory } from "./image-budget";
+import { boundedOffset, duplicateSelection, geometry, movableBounds, removeObjects } from "./editing";
+import { mergeCardDraft, retainHistory, type CardDraft } from "./revision";
 import EditorSurface, { blankSelection, countSelection, type BoardSelection, type Tool } from "./EditorSurface";
 import { cardId, exportScene, openScene } from "./scene";
 import AgentPanel from "./AgentPanel";
@@ -20,17 +22,24 @@ import { SaveBoardTemplate } from "../BoardTemplates";
 import "../editor.css";
 import "./lean.css";
 
-type Edit = { card: Card; fresh: boolean };
+type Edit = { card: Card; fresh: boolean; baseline?: Card; review?: string };
 type Delta = Pick<Receipt, "revision" | "changes">;
-type DeltaPage = { revision: number; deltas: Delta[]; nextRevision: number };
+type DeltaPage = { revision: number; deltas: Delta[]; nextRevision: number; snapshot?: Pick<Board, "nodes" | "edges"> };
 type HistoryAction = "record" | "undo" | "redo";
-type HistoryEntry = { changes: Change[]; scene?: ExcalidrawScene };
-type Submission = { operation: Operation; scene?: ExcalidrawScene; history: HistoryAction; selection?: BoardSelection };
+type HistoryEntry = { changes: Change[]; scene?: ExcalidrawScene; undoProof?: number[] };
+type Submission = {
+  operation: Operation; scene?: ExcalidrawScene; history: HistoryAction; selection?: BoardSelection;
+  draft?: CardDraft; baselines: (number | undefined)[];
+  undoProof?: number[]; preparedDrawing?: { expected: number; drawing: Drawing }; uncertain?: boolean;
+};
+type FailedSubmission = { submission: Submission; code: string; currentRevision?: number };
+export type CloseIntent = "board" | "window" | "restart";
 type Props = {
   opened: OpenBoard;
   fitOnOpen: boolean;
-  registerClose: MutableRefObject<((windowClose: boolean) => void) | undefined>;
-  onClose: () => void;
+  registerClose: MutableRefObject<((intent: CloseIntent) => void) | undefined>;
+  onClose: (error?: string) => void;
+  onReopen: (board: OpenBoard) => void;
   dark: boolean;
   onSettings: (trigger: HTMLElement) => void;
 };
@@ -61,7 +70,7 @@ function deadline<T>(task: Promise<T>, timeout: number) {
   });
 }
 
-export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, dark, onSettings }: Props) {
+export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, onReopen, dark, onSettings }: Props) {
   const { scope, board: info, drawing } = opened;
   const [board] = useState<Board>(() => ({ ...drawing, nodes: opened.nodes.sort(ordered), edges: opened.edges }));
   const [nodeIndex] = useState(() => new Map(board.nodes.map((node) => [node.id, node])));
@@ -82,9 +91,11 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
     message: `Drawing checkpoint ${info.drawingRevision}`,
     failed: false,
   });
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState(opened.drawingRepaired
+    ? "Unsupported drawing content was omitted. The pre-upgrade library backup keeps the original scene." : "");
   const [pending, setPending] = useState(false);
-  const [closeFailure, setCloseFailure] = useState<{ windowClose: boolean; message: string }>();
+  const [closeFailure, setCloseFailure] = useState<{ intent: CloseIntent; message: string; ownershipUnknown?: boolean }>();
+  const [syncFailure, setSyncFailure] = useState(false);
   const [, refresh] = useState(0);
   const update = () => refresh((value) => value + 1);
 
@@ -94,6 +105,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   const canvas = useRef<HTMLDivElement>(null);
   const controller = useRef<ExcalidrawImperativeAPI>(null);
   const settleScene = useRef<() => void>();
+  const chooseImage = useRef<() => void>();
   const active = useRef(false);
   const cardsLayer = useRef<HTMLDivElement>(null);
   const cards = useRef(new Map<Id, HTMLDivElement>());
@@ -107,9 +119,9 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   const undoHistory = useRef<HistoryEntry[]>([]);
   const redoHistory = useRef<HistoryEntry[]>([]);
   const semantic = useRef<Promise<void>>();
-  const failed = useRef<Submission>();
+  const failed = useRef<FailedSubmission>();
   const dependency = useRef<Id>();
-  const latestClose = useRef<(windowClose: boolean) => void>();
+  const latestClose = useRef<(intent: CloseIntent) => void>();
   const locked = useRef(false);
   const draftChanged = useRef(false);
   const editAnchor = useRef<HTMLElement>();
@@ -119,13 +131,13 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   const remoteBusy = useRef(false);
   const mounted = useRef(false);
   const remoteRefresh = useRef<() => void>();
-  const [saver] = useState(() => new Checkpoint(scope, info.drawingRevision, drawing, setSaveState));
+  const [saver] = useState(() => new Checkpoint(scope, info.drawingRevision, drawing, setSaveState, undefined, opened.drawingGeneration));
   useEffect(() => {
     const flushHidden = () => {
       if (document.hidden && !locked.current) void saver.flush().catch(() => {});
     };
     document.addEventListener("visibilitychange", flushHidden);
-    registerClose.current = (windowClose) => latestClose.current?.(windowClose);
+    registerClose.current = (intent) => latestClose.current?.(intent);
     return () => {
       registerClose.current = undefined;
       saver.dispose();
@@ -152,7 +164,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   function scheduleRemote() {
     remoteNeeded.current = true;
     if (!mounted.current || remoteTimer.current || remoteBusy.current || active.current || semantic.current
-      || failed.current || locked.current || edit) return;
+      || unknownWrite() || locked.current) return;
     remoteTimer.current = window.setTimeout(() => {
       remoteTimer.current = 0;
       remoteRefresh.current?.();
@@ -161,24 +173,33 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
 
   remoteRefresh.current = () => {
     if (!mounted.current || !remoteNeeded.current || remoteBusy.current || active.current || semantic.current
-      || failed.current || locked.current || edit) return;
+      || unknownWrite() || locked.current || edit) return;
     remoteNeeded.current = false;
     remoteBusy.current = true;
     void invoke<DeltaPage>("board_deltas", { scope, since: revision.current })
       .then((page) => {
         if (!mounted.current) return;
+        setSyncFailure(false);
         const changes = page.deltas.filter((delta) => delta.revision > revision.current);
-        if (changes.length) {
-          project(changes);
-          const retainDrawing = (stack: HistoryEntry[]) => stack.filter((entry) => entry.scene)
-            .map((entry) => ({ ...entry, changes: [] }));
-          undoHistory.current = retainDrawing(undoHistory.current);
-          redoHistory.current = retainDrawing(redoHistory.current);
-          if (!failed.current) setNotice(`Paired client update · revision ${revision.current}`);
+        if (page.snapshot || changes.length) {
+          if (page.snapshot) replaceSnapshot(page.revision, page.snapshot);
+          else project(changes);
+          const remoteChanges = page.snapshot ? undefined : changes.flatMap((delta) => delta.changes);
+          const undo = retainHistory(undoHistory.current, remoteChanges);
+          const redo = retainHistory(redoHistory.current, remoteChanges);
+          const expired = undo !== undoHistory.current || redo !== redoHistory.current;
+          undoHistory.current = undo;
+          redoHistory.current = redo;
+          if (!failed.current) setNotice(expired
+            ? "Undo history was shortened because a paired client changed related objects."
+            : `Paired client update · revision ${revision.current}`);
         }
         if (page.nextRevision < page.revision) remoteNeeded.current = true;
       }).catch((error) => {
-        if (mounted.current) setNotice(String(error));
+        if (mounted.current) {
+          setSyncFailure(true);
+          setNotice(String(error));
+        }
       }).finally(() => {
         remoteBusy.current = false;
         if (mounted.current) update();
@@ -189,6 +210,19 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   useEffect(() => {
     if (!edit && remoteNeeded.current) scheduleRemote();
   }, [edit]);
+
+  function replaceSnapshot(nextRevision: number, snapshot: Pick<Board, "nodes" | "edges">) {
+    board.nodes = snapshot.nodes.sort(ordered);
+    board.edges = snapshot.edges;
+    nodeIndex.clear();
+    for (const card of board.nodes) nodeIndex.set(card.id, card);
+    const picked = selectionRef.current;
+    const edgeIds = new Set(board.edges.map(({ id }) => id));
+    chooseSelection({ ...picked, cards: new Set([...picked.cards].filter((id) => nodeIndex.has(id))),
+      edges: new Set([...picked.edges].filter((id) => edgeIds.has(id))) });
+    revision.current = nextRevision;
+    update();
+  }
 
   function project(deltas: Delta[]) {
     const picked = selectionRef.current;
@@ -247,15 +281,36 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   function send(submission: Submission) {
     failed.current = undefined;
     setNotice("Saving board changes…");
-    semantic.current = invoke<Receipt>("apply_operation", { scope, operation: submission.operation })
+    let requested = false;
+    semantic.current = (async () => {
+      if (submission.scene && !submission.preparedDrawing) {
+        await saver.flush();
+        submission.preparedDrawing = { expected: saver.savedRevision,
+          drawing: { strokes: [], labels: [], arrows: [], excalidraw: submission.scene } };
+      }
+      requested = true;
+      return invoke<Receipt>("apply_operation", { scope, operation: submission.operation,
+        edit: { drawing: submission.preparedDrawing, undoProof: submission.undoProof } });
+    })()
       .then((receipt) => {
         project([receipt]);
-        finishEdit(submission.scene, receipt.inverse, submission.history, submission.selection);
+        finishEdit(submission.scene, receipt.inverse, submission.history, submission.selection,
+          receipt.undoProof, receipt.drawingRevision);
         setNotice(`Saved · revision ${receipt.revision}`);
       })
-      .catch((error) => {
-        failed.current = submission;
-        setNotice(String(error));
+      .catch((error: unknown) => {
+        const reply = typeof error === "object" && error !== null ? error as {
+          code?: string; message?: string; currentRevision?: number;
+        } : undefined;
+        const code = reply?.code ?? "transport";
+        if (requested && (code === "transport" || code === "storage")) submission.uncertain = true;
+        failed.current = { submission, code, currentRevision: reply?.currentRevision };
+        if (code === "revision_conflict") {
+          setNotice("The board changed while you were editing. Your change is available for review.");
+          scheduleRemote();
+        } else {
+          setNotice(reply?.message ?? String(error));
+        }
       })
       .finally(() => {
         semantic.current = undefined;
@@ -264,34 +319,124 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
       });
   }
 
+  function unknownWrite() {
+    return !!failed.current?.submission.uncertain;
+  }
+
+  async function dismissEdit() {
+    const failure = failed.current;
+    if (!failure || remoteBusy.current || semantic.current || locked.current) return;
+    if (unknownWrite()) {
+      remoteBusy.current = true;
+      update();
+      try {
+        const snapshot = await invoke<OpenBoard>("board_snapshot", { scope });
+        replaceSnapshot(snapshot.board.semanticRevision, snapshot);
+        if (failure.submission.preparedDrawing) {
+          replaceDrawing(openScene(snapshot.drawing));
+          saver.adopt(snapshot.board.drawingRevision);
+        }
+        undoHistory.current = [];
+        redoHistory.current = [];
+        setSyncFailure(false);
+      } catch (error) {
+        setNotice(String(error));
+        return;
+      } finally {
+        remoteBusy.current = false;
+        update();
+      }
+    }
+    failed.current = undefined;
+    setNotice("");
+    if (remoteNeeded.current) scheduleRemote();
+  }
+
   function canEdit() {
     return !locked.current && !semantic.current && !failed.current && !remoteBusy.current;
   }
 
-  function commit(changes: Change[], nextScene?: ExcalidrawScene, history: HistoryAction = "record", selected?: BoardSelection) {
+  function targetRevision(change: Change) {
+    switch (change.type) {
+      case "setNode": return nodeIndex.get(change.node.id)?.revision;
+      case "removeNode": return nodeIndex.get(change.id)?.revision;
+      case "setEdge": return board.edges.find((edge) => edge.id === change.edge.id)?.revision;
+      case "removeEdge": return board.edges.find((edge) => edge.id === change.id)?.revision;
+    }
+  }
+
+  function recoverEdit() {
+    const failure = failed.current;
+    if (!failure || remoteBusy.current || locked.current) return;
+    const { submission } = failure;
+    if (unknownWrite()) {
+      if (failure.code === "transport" || failure.code === "storage") send(submission);
+      else void dismissEdit();
+      return;
+    }
+    if (failure.code === "transport" || failure.code === "storage") {
+      send(submission);
+      return;
+    }
+    if (failure.code === "revision_conflict" && (remoteNeeded.current || syncFailure
+      || revision.current < (failure.currentRevision ?? 0))) {
+      scheduleRemote();
+      return;
+    }
+    if (submission.draft) {
+      const { card: pending, original, fresh } = submission.draft;
+      const current = nodeIndex.get(pending.id);
+      const card = current ? mergeCardDraft(original, pending, current) : { ...pending, id: fresh ? pending.id : id() };
+      if (card.parent && nodeIndex.get(card.parent)?.kind !== "group") card.parent = null;
+      const review = !fresh && !current ? "The original card was removed. You can create a new card from your draft."
+        : "Review your draft against the latest board before saving.";
+      failed.current = undefined;
+      draftChanged.current = true;
+      openEdit({ card, baseline: current, fresh: !current, review });
+      return;
+    }
+    if (failure.code !== "revision_conflict") return;
+    const { changes } = submission.operation;
+    if (changes.some((change, index) => change.type === "removeNode" || targetRevision(change) !== submission.baselines[index])) {
+      setNotice("Some objects in this change were edited. Dismiss the pending change to edit the current objects.");
+      return;
+    }
+    send({ ...submission, history: "record", preparedDrawing: undefined,
+      operation: { id: id(), expectedRevision: revision.current, changes } });
+  }
+
+  function commit(changes: Change[], nextScene?: ExcalidrawScene, history: HistoryAction = "record", selected?: BoardSelection,
+    draft?: CardDraft, undoProof?: number[]) {
     if (!canEdit() || (!changes.length && !nextScene)) return false;
-    if (changes.length > 64) {
+    if (!undoProof && changes.length > 64) {
       setNotice("This edit affects more than 64 cards or links. Select fewer objects and try again.");
       return false;
     }
     if (changes.length) {
-      send({ operation: { id: id(), expectedRevision: revision.current, changes }, scene: nextScene, history, selection: selected });
+      send({ operation: { id: id(), expectedRevision: revision.current, changes }, scene: nextScene, history,
+        selection: selected, draft, undoProof, baselines: changes.map(targetRevision) });
     } else {
       finishEdit(nextScene, [], history, selected);
     }
     return true;
   }
 
-  function finishEdit(nextScene: ExcalidrawScene | undefined, inverse: Change[], history: HistoryAction, selected?: BoardSelection) {
-    const entry: HistoryEntry = { changes: inverse, scene: nextScene ? sceneRef.current : undefined };
+  function replaceDrawing(nextScene: ExcalidrawScene) {
+    sceneRef.current = nextScene;
+    setScene(nextScene);
+    drawing.excalidraw = nextScene;
+    drawing.strokes = [];
+    drawing.labels = [];
+    drawing.arrows = [];
+  }
+
+  function finishEdit(nextScene: ExcalidrawScene | undefined, inverse: Change[], history: HistoryAction, selected?: BoardSelection,
+    undoProof?: number[], drawingRevision?: number) {
+    const entry: HistoryEntry = { changes: inverse, scene: nextScene ? sceneRef.current : undefined, undoProof };
     if (nextScene) {
-      sceneRef.current = nextScene;
-      setScene(nextScene);
-      drawing.excalidraw = nextScene;
-      drawing.strokes = [];
-      drawing.labels = [];
-      drawing.arrows = [];
-      saver.changed();
+      replaceDrawing(nextScene);
+      if (drawingRevision === undefined) saver.changed();
+      else saver.adopt(drawingRevision);
     }
     if (selected) chooseSelection(selected);
     else if (nextScene) {
@@ -307,6 +452,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
       else redoHistory.current = [];
       undoHistory.current.push(entry);
       if (undoHistory.current.length > 24) undoHistory.current.shift();
+      if (history === "record" && nextScene) boundImageHistory(nextScene.files, undoHistory.current);
     }
     update();
   }
@@ -314,7 +460,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   function changeHistory(redo = false) {
     if (active.current || edit) return;
     const entry = (redo ? redoHistory : undoHistory).current.at(-1);
-    if (entry) commit(entry.changes, entry.scene, redo ? "redo" : "undo");
+    if (entry) commit(entry.changes, entry.scene, redo ? "redo" : "undo", undefined, undefined, entry.undoProof);
   }
 
   function connect(card?: Card) {
@@ -358,8 +504,9 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
       height: Number(values.get("height")), x: Number(values.get("x")), y: Number(values.get("y")),
       parent: (values.get("parent") || null) as Card["parent"],
     };
-    if (edit.fresh || card.parent !== edit.card.parent) card.order = (board.nodes.at(-1)?.order ?? -1) + 1;
-    if (!commit([setNode(card)], undefined, "record", { ...blankSelection(), cards: new Set([card.id]) })) return;
+    if (edit.fresh || card.parent !== (edit.baseline ?? edit.card).parent) card.order = (board.nodes.at(-1)?.order ?? -1) + 1;
+    if (!commit([setNode(card)], undefined, "record", { ...blankSelection(), cards: new Set([card.id]) },
+      { original: edit.baseline ?? edit.card, card, fresh: edit.fresh })) return;
     closeEdit(surface());
   }
 
@@ -369,29 +516,37 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
     await saver.flush();
   }
 
-  function leave(windowClose: boolean, discard = false) {
+  function leave(intent: CloseIntent, discard = false) {
     if (locked.current) return;
     if (!discard && controller.current?.getAppState().editingTextElement) {
-      setCloseFailure({ windowClose, message: "Finish editing the board text before closing." });
+      setCloseFailure({ intent, message: "Finish editing the board text before closing.",
+        ownershipUnknown: closeFailure?.ownershipUnknown });
       return;
     }
-    settleScene.current?.();
+    if (!discard) settleScene.current?.();
     locked.current = true;
     setPending(true);
     setCloseFailure(undefined);
     saver.stopTimer();
     void (async () => {
+      let boardClosed = false;
+      let ownershipUnknown = closeFailure?.ownershipUnknown ?? false;
       try {
         if (!discard) {
           if (draftChanged.current) throw new Error("Save or cancel the open edit before closing.");
           await deadline(flush(), 4_000);
         }
         saver.stopTimer();
-        await invoke("close_board", { scope });
-        if (windowClose) await invoke("finish_close");
-        else onClose();
+        ownershipUnknown = true;
+        await deadline(invoke("close_board", { scope }), 4_000);
+        boardClosed = true;
+        saver.dispose();
+        if (intent === "window") await invoke("finish_close");
+        if (intent === "restart") await invoke("restart_updated");
+        if (intent === "board") onClose();
       } catch (error) {
-        setCloseFailure({ windowClose, message: String(error) });
+        if (boardClosed) onClose(String(error));
+        else setCloseFailure({ intent, message: String(error), ownershipUnknown });
       } finally {
         locked.current = false;
         setPending(false);
@@ -400,23 +555,56 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   }
   latestClose.current = leave;
 
+  async function keepEditing() {
+    if (!closeFailure || locked.current) return;
+    if (!closeFailure.ownershipUnknown) {
+      setCloseFailure(undefined);
+      return;
+    }
+    locked.current = true;
+    setPending(true);
+    try {
+      const reopened = await invoke<OpenBoard>("open_board", { project: scope.projectId, board: scope.boardId });
+      if (reopened.scope.instance !== scope.instance) onReopen(reopened);
+      else {
+        setCloseFailure(undefined);
+        remoteNeeded.current = true;
+      }
+    } catch (error) {
+      setCloseFailure({ ...closeFailure, message: String(error) });
+    } finally {
+      locked.current = false;
+      setPending(false);
+      if (remoteNeeded.current) scheduleRemote();
+    }
+  }
+
   async function prepareExport(format: "png" | "svg" | "board") {
     if (locked.current || active.current) return;
+    if (draftChanged.current) { setNotice("Save or cancel the open edit before exporting."); return; }
+    if (controller.current?.getAppState().editingTextElement) {
+      setNotice("Finish editing the board text before exporting.");
+      return;
+    }
     settleScene.current?.();
     locked.current = true;
     setPending(true);
     try {
       await deadline(flush(), 4_000);
-      const written = format === "board"
-        ? await invoke<boolean>("export_board", { scope })
-        : await invoke<boolean>("export_preview", await (await exportScene(board.nodes, board.edges, sceneRef.current, format)).arrayBuffer(),
-          { headers: { "x-board-image": format } });
+      let written: boolean;
+      if (format === "board") written = await invoke<boolean>("export_board", { scope });
+      else {
+        const snapshot = await invoke<OpenBoard>("board_snapshot", { scope });
+        const image = await exportScene(snapshot.nodes, snapshot.edges, openScene(snapshot.drawing), format);
+        written = await invoke<boolean>("export_preview", await image.arrayBuffer(), { headers: { "x-board-image": format } });
+      }
       if (written) setNotice("Export saved.");
     } catch (error) {
       setNotice(String(error));
     } finally {
       locked.current = false;
       setPending(false);
+      if (remoteNeeded.current) scheduleRemote();
     }
   }
 
@@ -480,7 +668,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   function deleteSelected() {
     if (active.current || edit) return;
     const picked = selectionRef.current;
-    const { changes } = removeSelection(board, { ...picked, marks: new Set() });
+    const changes = removeObjects(board, picked);
     // Native Delete owns freeform deletion, including frame membership and bindings.
     if (picked.elements.size) {
       surface()?.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", code: "Delete", bubbles: true }));
@@ -539,6 +727,10 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   }
 
   function selectTool(next: Tool) {
+    if (next === "image") {
+      if (canEdit() && !active.current) chooseImage.current?.();
+      return;
+    }
     setTool(next);
     surface()?.focus({ preventScroll: true });
     dependency.current = undefined;
@@ -655,12 +847,13 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
             closeDisclosure(menu.current);
             onSettings(trigger);
           }}><Icon name="settings" size={16} />Settings</button>
-          <button type="button" disabled={pending} onClick={() => leave(false)}><Icon name="back" size={16} />Close board</button>
+          <button type="button" disabled={pending} onClick={() => leave("board")}><Icon name="back" size={16} />Close board</button>
         </div>
       </details>
       <p id="board-keyboard-summary" className="visually-hidden">Press N to add a card. Arrow keys move the selection. Enter edits the selected card or text. F1 opens all shortcuts.</p>
       <div role="status" aria-atomic="true" className="visually-hidden">{card ? `Selected ${card.title}` : count ? `${count} selected` : ""}</div>
       <EditorSurface board={board} scene={scene} container={canvas} cardsLayer={cardsLayer} cards={cards} active={active}
+        chooseImage={chooseImage}
         controller={controller} sync={settleScene} selection={selection} view={view} tool={tool} keepTool={keepTool}
         dark={dark} canEdit={canEdit} readOnly={pending || !!edit || keyboardHelp || !!closeFailure}
         onReady={() => {
@@ -859,6 +1052,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
       </Modal>}
       {edit && <Modal title={edit.fresh ? "Add card" : "Edit card"} cancel={cancelEdit}>
         <h2>{edit.fresh ? "Add card" : "Edit card"}</h2>
+        {edit.review && <p role="status">{edit.review}</p>}
         <form className="lean-edit" onSubmit={enterEdit} onChange={() => { draftChanged.current = true; }}
           onKeyDown={(event) => {
             if (event.key !== "Enter" || event.nativeEvent.isComposing || (!event.ctrlKey && !event.metaKey)) return;
@@ -892,22 +1086,25 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
         </div>
         </form>
       </Modal>}
-      <div className="lean-status" data-visible={!!(notice || failed.current || saveState.failed || saveState.pending)}>
+      <div className="lean-status" data-visible={!!(notice || failed.current || syncFailure || saveState.failed || saveState.pending)}>
         {notice ? <output data-card-save="">{notice}</output> : <span className="visually-hidden">Revision {revision.current}</span>}
         <output data-drawing-save="" className={saveState.failed || saveState.pending ? undefined : "visually-hidden"}>{saveState.message}</output>
-        {failed.current && <div><button type="button" disabled={pending} onClick={() => { if (failed.current) send(failed.current); }}>Retry card change</button>
-          <button type="button" disabled={pending} onClick={() => {
-            failed.current = undefined;
-            setNotice("");
-            if (remoteNeeded.current) scheduleRemote();
-          }}>Dismiss card change</button></div>}
+        {syncFailure && <button type="button" disabled={pending} onClick={scheduleRemote}>Refresh board</button>}
+        {failed.current && <div>{(unknownWrite() || ["transport", "storage"].includes(failed.current.code)
+          || failed.current.submission.draft || failed.current.code === "revision_conflict") &&
+          <button type="button" disabled={pending || remoteBusy.current} onClick={recoverEdit}>
+            {["transport", "storage"].includes(failed.current.code) ? "Retry card change" : unknownWrite() ? "Refresh board state"
+              : failed.current.submission.draft ? "Review card change" : "Reapply board change"}
+          </button>}
+          <button type="button" disabled={pending || remoteBusy.current} onClick={() => void dismissEdit()}>Dismiss card change</button></div>}
         {saveState.failed && <button type="button" disabled={pending} onClick={() => void saver.flush().catch(() => {})}>Retry drawing save</button>}
       </div>
-      {closeFailure && <Modal title="Could not close board" className="lean-close" cancel={() => setCloseFailure(undefined)} role="alertdialog">
+      {closeFailure && <Modal title={closeFailure.intent === "restart" ? "Could not restart" : "Could not close board"}
+        className="lean-close" cancel={() => void keepEditing()} role="alertdialog">
         <p>{closeFailure.message}</p>
-        <button type="button" onClick={() => leave(closeFailure.windowClose)}>Retry close</button>
-        <button type="button" data-initial-focus onClick={() => setCloseFailure(undefined)}>Keep editing</button>
-        <button type="button" onClick={() => leave(closeFailure.windowClose, true)}>Discard pending changes</button>
+        <button type="button" onClick={() => leave(closeFailure.intent)}>{closeFailure.intent === "restart" ? "Retry restart" : "Retry close"}</button>
+        <button type="button" data-initial-focus disabled={pending} onClick={() => void keepEditing()}>Keep editing</button>
+        <button type="button" onClick={() => leave(closeFailure.intent, true)}>Discard pending changes</button>
       </Modal>}
     </div>
   );

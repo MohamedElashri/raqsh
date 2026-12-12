@@ -7,7 +7,7 @@ sh site/build.sh --base-url http://127.0.0.1:1702/
 python3 -m http.server 1702 --directory site/public
 ```
 
-The static output is in `site/public/`. The build copies the repository’s installer into that directory. Use `sh site/build.sh` for the production URL configured in `config.toml`.
+The static output is in `site/public/`. Use `sh site/build.sh` for the production URL configured in `config.toml`. Pages verifies the uploaded release assets and sets `RAQSH_SITE_RELEASE_TAG` so download links use the verified GitHub tag.
 
 The screenshots show `static/examples/raqsh-release-board.raqsh` open in the native macOS app during a live Codex pairing. The cropped images highlight queued feedback and the acknowledged task update. Each links to the full app screenshot. Open the example with **Import board** in Raqsh.
 
@@ -26,4 +26,4 @@ contain the live product and approved versioned terms URLs. Keep the
 
 ## Linux downloads
 
-The website installer defaults to a user install and checks release assets against `SHA256SUMS`. Set `linux_archive` in `data/downloads.toml` to `raqsh-linux-x86_64.tar.gz` once the latest public release includes that file. The download page links to the current DEB, RPM and macOS ZIP while the archive link is pending.
+The GitHub release installer defaults to a user install and checks release assets against `SHA256SUMS`. The download page links to the Linux archive, DEB, RPM, and macOS ZIP from the verified release.

@@ -279,32 +279,7 @@ section[id], h2[id], #install, #macos-first-launch { scroll-margin-top: 1.5rem; 
 .download-packages > p { margin-block: .375rem 1rem; }
 .package h4 { margin: 0 0 .5rem; font-size: 1.125rem; }
 .download-links { display: flex; flex-wrap: wrap; column-gap: 1.25rem; }
-.install-box { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
-.install-tools {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  padding-inline: .5rem;
-  border-bottom: 1px solid var(--line);
-}
-.install-methods { display: flex; gap: .25rem; }
-.install-tools button {
-  min-height: 2.75rem;
-  padding-inline: .625rem;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: .9375rem;
-  cursor: pointer;
-}
-.install-tools button:hover { color: var(--brand); }
-.install-methods button { border-bottom: 2px solid transparent; }
-.install-methods button[aria-pressed="true"] { border-color: var(--brand); color: var(--ink); font-weight: 700; }
-.install-box pre { padding: .875rem 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-.install-box pre + pre { border-top: 1px solid var(--line); }
 code { font: .875em/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
-.copy { font-weight: 650; }
 .resource-links { list-style: ""; margin-top: .5rem; padding: 0; }
 .resource-links a { display: inline-flex; min-height: 2.75rem; align-items: center; }
 

@@ -1,10 +1,34 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyMarks, boundedOffset, duplicateSelection, emptySelection, invertMarks, movableBounds, removeSelection,
+import { applyMarks, boundedOffset, duplicateSelection, emptySelection, invertMarks, movableBounds, removeObjects, removedMarks,
   translateMark } from "../src/lean/editing.ts";
 import { makeCard } from "../src/model.ts";
+import { mergeCardDraft, retainHistory } from "../src/lean/revision.ts";
 
-test("deleting a group removes its incident links and keeps unselected children", () => {
+test("paired updates keep unrelated mixed entries and discard overlapping history as a unit", () => {
+  const card = { ...makeCard("Mixed deletion", [0, 0], 0), parent: "same-group" };
+  const other = { ...makeCard("Unrelated", [300, 0], 1), parent: card.parent };
+  const older = { changes: [], drawing: "Before deletion" };
+  const mixed = { changes: [{ type: "setNode", node: card }], drawing: "Restore image" };
+  const newer = { changes: [], drawing: "After deletion" };
+  const undo = [older, mixed, newer];
+  assert.equal(retainHistory(undo, [{ type: "setNode", node: other }]), undo);
+  assert.deepEqual(retainHistory(undo, [{ type: "removeNode", id: card.id }]), [newer]);
+  assert.deepEqual(retainHistory(undo), [newer]);
+  const redo = [{ changes: [{ type: "removeNode", id: card.id }], drawing: "Remove image" }];
+  const dependency = { id: "dependency", from: other.id, to: card.id, kind: "dependency", revision: 1 };
+  assert.equal(retainHistory(redo, [{ type: "setNode", node: other }]), redo);
+  assert.deepEqual(retainHistory(redo, [{ type: "setEdge", edge: dependency }]), []);
+});
+
+test("reviewing a stale card draft preserves unrelated paired-client edits", () => {
+  const original = makeCard("Original", [0, 0], 0);
+  const draft = { ...original, title: "Local title" };
+  const current = { ...original, title: "Agent title", status: "inProgress", statusSource: "agent", revision: 3 };
+  assert.deepEqual(mergeCardDraft(original, draft, current), { ...current, title: draft.title });
+});
+
+test("card deletion sends only explicit removals for the store to expand", () => {
   const group = { ...makeCard("Group", [0, 0], 0), kind: "group" };
   const child = { ...makeCard("Child", [10, 10], 1), parent: group.id };
   const unrelated = makeCard("Other", [500, 10], 2);
@@ -13,13 +37,12 @@ test("deleting a group removes its incident links and keeps unselected children"
   const board = { nodes: [group, child, unrelated], edges: [edge, otherEdge], strokes: [], labels: [], arrows: [] };
   const selection = emptySelection();
   selection.cards.add(group.id);
-  const removed = removeSelection(board, selection);
-  assert.deepEqual(removed.changes, [
-    { type: "removeEdge", id: edge.id },
+  selection.edges.add(edge.id);
+  selection.edges.add(otherEdge.id);
+  assert.deepEqual(removeObjects(board, selection), [
     { type: "removeNode", id: group.id },
-    { type: "setNode", node: { ...child, parent: null } },
+    { type: "removeEdge", id: otherEdge.id },
   ]);
-  assert.deepEqual(removed.marks, []);
 });
 
 test("duplicating cards remaps group membership and copies internal dependencies", () => {
@@ -47,7 +70,7 @@ test("drawing history restores removed marks in their original order and preserv
   const board = { nodes: [], edges: [], strokes: marks.slice(), arrows: [], labels: [] };
   const selection = emptySelection();
   selection.marks = new Set([marks[0], marks[1], marks[3]]);
-  const removed = removeSelection(board, selection).marks;
+  const removed = removedMarks(board, selection);
   assert.equal(applyMarks(board, removed), -6);
   assert.deepEqual(board.strokes, [marks[2]]);
   assert.equal(applyMarks(board, invertMarks(removed)), 6);

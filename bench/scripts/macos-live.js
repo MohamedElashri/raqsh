@@ -275,8 +275,20 @@
 
   async function run() {
     const started = performance.now();
+    if (mode === "updater-reopened") {
+      await waitFor(() => find('[data-editor-ready="true"]'), "the replacement editor");
+      await waitFor(() => find(".lean-card")?.textContent === title, "the card saved before the update");
+      report("pass", { mode });
+      return;
+    }
     if (mode === "about" || mode === "updater") {
-      (await waitFor(() => button("Skip tour"), "the first-run tour")).click();
+      if (mode === "updater") {
+        await waitFor(() => find('[data-editor-ready="true"]'), "the existing board fixture");
+        await createCard();
+        find(".board-header > summary").click();
+      } else {
+        (await waitFor(() => button("Skip tour"), "the first-run tour")).click();
+      }
       (await waitFor(() => button("Settings"), "the Settings entry")).click();
       if (mode === "about") {
         const dark = await waitFor(() => find('input[name="appearance"][value="dark"]:enabled'), "the theme control");
@@ -306,6 +318,11 @@
         check(!button("Install update"), "A corrupted package must not be installable");
         button("Download update").click();
         await waitFor(() => button("Install update"), "a verified package");
+        button("Discard download").click();
+        await waitFor(() => button("Check for updates"), "the discarded package to clear");
+        button("Check for updates").click();
+        (await waitFor(() => button("Download update"), "the release after checking again")).click();
+        await waitFor(() => button("Install update"), "the verified replacement download");
         report("updater-downloaded");
         await hold();
         button("Install update").click();
@@ -326,7 +343,7 @@
       check(license.open && licenseText.includes(commercial ? "Raqsh Commercial License" : "## Distribution License"),
         "The bundled Raqsh license must open without a network request");
       if (commercial) {
-        for (const command of ["check_update", "download_update", "install_update", "restart_updated"]) {
+        for (const command of ["check_update", "download_update", "discard_update", "install_update", "restart_updated"]) {
           const refused = await window.__TAURI_INTERNALS__.invoke(command)
             .then(() => false, (error) => String(error).includes("Ko-fi order"));
           check(refused, `${command} must refuse public updates in the commercial edition`);

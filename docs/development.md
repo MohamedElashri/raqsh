@@ -96,19 +96,23 @@ With `tauri-driver` and `WebKitWebDriver` installed, run the editing check from 
 ```sh
 pnpm desktop:build
 python3 bench/scripts/linux-editing.py target/release/raqsh
+python3 bench/scripts/linux-recovery.py target/release/raqsh
 ```
 
-The check uses a disposable board and exercises keyboard shortcuts, grouped pointer gestures, drawing edits, unified history, and reopening the saved board.
+The checks use disposable boards and exercise keyboard shortcuts, grouped pointer gestures, drawing edits, unified history, and reopening the saved board. The recovery check drops desktop replies to exercise board ownership, edit reconciliation, and mixed graph and drawing undo and redo.
 
 Run `python3 bench/scripts/linux-preferences.py target/release/raqsh` to verify first launch, reopening the tour, switching the board theme, and recovering from a settings write failure. Both checks use isolated local data.
 
 ## Releases and updates
 
-1. Generate a Tauri updater key outside the repository with `pnpm exec tauri signer generate --write-keys /path/to/raqsh-updater.key`. Store the private key securely. Set `TAURI_SIGNING_PRIVATE_KEY` and, if used, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` as GitHub repository secrets. Set the contents of the public key file as the `RAQSH_UPDATER_PUBLIC_KEY` repository variable. Keep the same updater key for future releases so installed versions can verify them.
-2. Push a tag `vMAJOR.MINOR.PATCH` whose version matches `apps/desktop/src-tauri/Cargo.toml`, then dispatch **Release** with that tag. The macOS bundle uses ad hoc signing. [First launch on macOS](https://melashri.net/raqsh/#macos-first-launch)
-3. Download the draft’s packages, verify `SHA256SUMS`, and smoke-test the installers. Publish the draft after those checks pass.
+1. Enable immutable releases in the repository settings. Protect `main` and release tags matching `v*`, including tag creation, updates and deletion. Limit the `release-signing` and `release-publishing` environments to `main` and require separate approvals.
+2. Keep the private updater key and optional password in `release-signing` as `RAQSH_RELEASE_SIGNING_KEY` and `RAQSH_RELEASE_SIGNING_PASSWORD`. Release builds, the installer and Pages use the [public key checked into the repository](../site/static/keys/raqsh-minisign.pub). Set `RAQSH_RELEASE_POLICY_READ_TOKEN` in `release-publishing` to a repository-scoped token with Administration and Actions read permission. The promotion job uses it to check repository and environment protections. The workflow token performs the publication.
+3. Use a fresh `vMAJOR.MINOR.PATCH` tag on `main` matching `apps/desktop/src-tauri/Cargo.toml`. Use v0.3.1 or later for the signed installer contract. Dispatch **Release** from `main`. The workflow signs the approved build outputs, creates a draft and verifies the uploaded asset digests. Dispatch **Publish release** with the verified draft tag. Its separate `release-publishing` approval precedes signature, tag and uploaded digest checks and promotion to the stable channel. The macOS bundle uses ad hoc signing. [First launch on macOS](https://melashri.net/raqsh/#macos-first-launch)
+4. Run **Publish website** from `main` after publication. Pages verifies the immutable release and pins all download links to that tag. A failed check leaves the previous deployment live.
 
-Release builds embed the updater public key. The workflow signs the macOS, Debian, and RPM update packages against the release version and publishes a `latest.json` manifest to GitHub Releases. The download and manifest must be publicly reachable by the app. On Linux, installation may request system authorization. Local builds without the updater key show version information in About.
+Release builds embed the updater public key. The app verifies the version-bound package signature and the signed release metadata, checks the library schema and refreshes the available release before installation. On Linux, installed DEB and RPM packages request system authorization once and apply the update through APT or DNF. Use the signed installer from a terminal when a system authorization agent is unavailable. Local builds without the updater key show version information in About.
+
+Key rotation requires a verified manual upgrade. Current installations trust the key they shipped with. Update the pinned key, signer secret, verification instructions, and published fingerprint together. Announce the replacement and its fingerprint through a channel users already trust independently of the affected releases. Preserve prior immutable releases for version-specific verification.
 
 The Linux user archive reuses the matching DEB's executable, helper, icons and notices. After `pnpm desktop:build` and `pnpm desktop:bundle --bundles deb,rpm`, run the shared packager for either edition.
 
@@ -116,6 +120,12 @@ The Linux user archive reuses the matching DEB's executable, helper, icons and n
 bash scripts/bundle-linux-user.sh path/to/package.deb raqsh-linux-x86_64.tar.gz
 ```
 
-Include the archive in the release checksums. The public `install.sh` defaults to the user archive on Linux, and `--system` selects APT or DNF. User installations update by replacing the archive contents, with the executable and MCP helper kept at the same paths. [User installation and upgrade instructions](linux-install.md)
+Include the archive in the signed manifest. The public `install.sh` defaults to the user archive on Linux, and `--system` selects APT or DNF. User installations update by replacing the archive contents, with the executable and MCP helper kept at the same paths. [User installation and upgrade instructions](linux-install.md)
+
+## Board library upgrades and history
+
+The v4 database migration saves `boards.pre-v4.sqlite3` in the private library before changing the schema. To restore it, close Raqsh, keep a separate copy of the active database, and copy the backup into place as `boards.sqlite3` with mode `0600`. The app upgrades the restored file on the next launch. Keep the backup private because it contains the earlier board contents and history.
+
+Each board keeps up to 256 operation receipts and 16 MiB of receipt payloads. Recent retries return their saved receipts. Once a receipt expires, the old expected revision prevents the same request from committing again. The desktop replaces an expired delta cursor with a semantic snapshot. MCP clients receiving `snapshot_required` read node and edge pages at one revision and then resume from that revision. Pairings created after the upgrade can read current data and revisions committed after approval. The board keeps the latest 512 responded or cancelled feedback items. Each pairing can have up to 128 open items per board, including acknowledged items awaiting a response. The board owner can cancel queued items and acknowledged items awaiting a response. Revoking a pairing cancels its open feedback.
 
 The public release workflow and shell installer distribute the noncommercial edition. The build generates the edition label, license resource and updater configuration together from the edition selected in `branding/edition.json`. The commercial release uses the same app and package identities and delivers updates through Ko-fi.

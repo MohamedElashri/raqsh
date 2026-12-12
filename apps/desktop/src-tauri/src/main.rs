@@ -6,17 +6,48 @@ mod board_templates;
 mod bridge;
 mod commands;
 mod file_dialog;
+mod fixtures;
 mod github_issue;
 mod mcp_setup;
 mod preferences;
+mod release_metadata;
+#[cfg(target_os = "linux")]
+mod system_update;
 mod updates;
 mod verification;
 
 fn main() -> tauri::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--install-system-update")
+    {
+        system_update::install_as_root()?;
+        return Ok(());
+    }
     #[cfg(feature = "combined-mcp")]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
         raqsh_mcp::main_entry(std::env::args_os().skip(2), true)?;
         return Ok(());
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--release-metadata")
+    {
+        println!(
+            "version={}\nschema={}",
+            env!("CARGO_PKG_VERSION"),
+            board_store::DB_VERSION
+        );
+        return Ok(());
+    }
+    let fixture =
+        std::env::args().find_map(|arg| arg.strip_prefix("--fixture=").map(str::to_owned));
+    if fixture
+        .as_ref()
+        .is_some_and(|name| !fixtures::supported(name))
+    {
+        return Err(std::io::Error::other("Unknown benchmark fixture").into());
     }
 
     #[cfg(all(target_os = "macos", feature = "macos-live-test"))]
@@ -36,33 +67,23 @@ fn main() -> tauri::Result<()> {
         _ => None,
     });
     #[cfg(all(target_os = "macos", feature = "macos-live-test"))]
-    if live_test == Some("updater") {
+    let live_test = if live_test == Some("updater") {
         let executable = std::env::current_exe()?;
         let contents = executable.parent().and_then(std::path::Path::parent);
-        if contents.is_some_and(|path| path.join("Resources/update-fixture").is_file())
-            && let Some(result) = std::env::args().find_map(|arg| {
-                arg.strip_prefix("--update-fixture-result=")
-                    .map(str::to_owned)
-            })
-        {
-            std::fs::write(result, "restarted")?;
-            return Ok(());
+        if contents.is_some_and(|path| path.join("Resources/update-fixture").is_file()) {
+            Some("updater-reopened")
+        } else {
+            live_test
         }
-    }
-    #[cfg(all(target_os = "macos", feature = "macos-live-test"))]
-    let live_library = if live_test.is_some() {
-        if std::env::var_os("RAQSH_TEST_LIBRARY").is_none()
-            || std::env::var_os("RAQSH_RUNTIME_DIR").is_none()
-        {
-            return Err(std::io::Error::other(
-                "The macOS live test requires an isolated library and runtime directory",
-            )
-            .into());
-        }
-        Some(board_ipc::default_library()?)
     } else {
-        None
+        live_test
     };
+    let isolated = fixture.is_some() || std::env::args_os().any(|arg| arg == "--phase-zero-probe");
+    #[cfg(all(target_os = "macos", feature = "macos-live-test"))]
+    let isolated = isolated || live_test.is_some();
+    let fixtures = isolated
+        .then(|| fixtures::environment(fixture.is_some()))
+        .transpose()?;
     let (socket_owner, socket) = board_ipc::SocketOwner::bind()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -82,10 +103,13 @@ fn main() -> tauri::Result<()> {
             commands::rename_board,
             commands::delete_board,
             commands::open_board,
+            commands::board_snapshot,
             commands::close_board,
             commands::apply_operation,
             commands::save_drawing,
+            commands::inspect_scene_image,
             verification::list_verification,
+            verification::archived_verification,
             verification::save_verification,
             verification::remove_verification,
             verification::open_verification_reference,
@@ -106,6 +130,8 @@ fn main() -> tauri::Result<()> {
             commands::open_about_link,
             commands::pair_client,
             commands::mcp_clients,
+            commands::pairing_cleanup_warning,
+            commands::retry_pairing_cleanup,
             commands::install_board_skill,
             commands::save_board_skill,
             commands::connect_client,
@@ -118,6 +144,7 @@ fn main() -> tauri::Result<()> {
             commands::board_deltas,
             updates::update_info,
             updates::check_update,
+            updates::discard_update,
             updates::download_update,
             updates::install_update,
             updates::restart_updated,
@@ -132,10 +159,15 @@ fn main() -> tauri::Result<()> {
             }
         })
         .setup(move |app| {
-            let library = app.path().app_data_dir()?.join("library");
+            let (library, project) = match fixtures {
+                Some(env) => (env.library, env.project),
+                None => (app.path().app_data_dir()?.join("library"), None),
+            };
             #[cfg(all(target_os = "macos", feature = "macos-live-test"))]
-            let library = live_library.unwrap_or(library);
-            app.manage(commands::Desktop::start(library)?);
+            let update_result = (live_test == Some("updater-reopened"))
+                .then(|| library.with_file_name("restarted"));
+            app.manage(commands::Desktop::start(library, project)?);
+            commands::schedule_pairing_cleanup(app.handle().clone());
             app.manage(bridge::RuntimeBridge::start(
                 app.handle().clone(),
                 socket_owner,
@@ -156,15 +188,7 @@ fn main() -> tauri::Result<()> {
                         || dev_origin.as_ref() == Some(&url.origin())
                 })
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
-            if let Some(fixture) = std::env::args().find_map(|arg| match arg.as_str() {
-                "--fixture=empty" => Some("empty"),
-                "--fixture=tiny" => Some("tiny"),
-                "--fixture=ordinary" => Some("ordinary"),
-                "--fixture=normal" => Some("normal"),
-                "--fixture=stress" => Some("stress"),
-                "--fixture=showcase" => Some("showcase"),
-                _ => None,
-            }) {
+            if let Some(fixture) = fixture {
                 window = window
                     .initialization_script(format!("window.__BOARD_FIXTURE__ = '{fixture}';"));
             }
@@ -180,10 +204,15 @@ fn main() -> tauri::Result<()> {
                     .initialization_script(format!(
                         "window.__RAQSH_LIVE_MODE__ = '{mode}'; window.__RAQSH_LIVE_PROVIDER__ = '{provider}';\n{script}"
                     ))
-                    .on_document_title_changed(|window, title| {
+                    .on_document_title_changed(move |window, title| {
                         if let Some(report) = title.strip_prefix("raqsh-live:") {
                             println!("raqsh-live:{report}");
                             if report.starts_with("{\"event\":\"pass\"") {
+                                if let Some(path) = &update_result {
+                                    if let Err(error) = std::fs::write(path, "reopened existing board") {
+                                        eprintln!("Could not report the completed update restart: {error}");
+                                    }
+                                }
                                 let _ = window.close();
                             }
                         }
@@ -203,6 +232,7 @@ fn main() -> tauri::Result<()> {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 app.state::<bridge::RuntimeBridge>().stop();
+                app.state::<commands::Desktop>().shutdown();
             }
         });
     Ok(())

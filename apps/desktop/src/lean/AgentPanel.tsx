@@ -25,6 +25,7 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
   const [provider, setProvider] = useState<string>();
   const [revoking, setRevoking] = useState<Id>();
   const [message, setMessage] = useState("");
+  const [cleanupWarning, setCleanupWarning] = useState<string | null>(null);
   const [connected, setConnected] = useState("");
   const [busy, setBusy] = useState(false);
   const nextFeedback = useRef<{ id: Id; text: string; binding: Id }>();
@@ -57,6 +58,14 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
     let running = false;
     let needFeedback = false;
     let needBindings = false;
+    let cleanupRead = 0;
+
+    function readCleanup() {
+      const read = ++cleanupRead;
+      void invoke<string | null>("pairing_cleanup_warning").then((value) => {
+        if (alive && read === cleanupRead) setCleanupWarning(value);
+      }).catch((error) => { if (alive) setMessage(String(error)); });
+    }
 
     void invoke<Client[]>("mcp_clients").then((value) => { if (alive) setClients(value); })
       .catch((error) => { if (alive) setMessage(String(error)); });
@@ -91,9 +100,11 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
       needBindings = true;
       schedule();
     });
-    void Promise.all([feedback, clients]).then(() => {
+    const cleanup = listen("board-pairing-cleanup", readCleanup);
+    void Promise.all([feedback, clients, cleanup]).then(() => {
       needBindings = true;
       needFeedback = true;
+      readCleanup();
       schedule();
     }).catch((error) => { if (alive) setMessage(String(error)); });
     return () => {
@@ -102,6 +113,7 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
       clearTimeout(timer);
       void feedback.then((stop) => stop()).catch(() => {});
       void clients.then((stop) => stop()).catch(() => {});
+      void cleanup.then((stop) => stop()).catch(() => {});
     };
   }, [scope, loadFeedback]);
 
@@ -232,13 +244,17 @@ export default function AgentPanel({ scope, onClose }: { scope: Scope; onClose: 
       </form>
     </>}
     {message && <output role="alert">{message}</output>}
+    {cleanupWarning && <div>
+      <output role="status">{cleanupWarning}</output>
+      <button type="button" disabled={busy} onClick={() => run(() => invoke("retry_pairing_cleanup"))}>Retry pairing cleanup</button>
+    </div>}
     {connected && <output role="status">{connected}</output>}
     {items.length > 0 && <ol aria-label="Board feedback">
       {items.map((item) => <li key={item.id}>
         <small>{bindings.find((client) => client.id === item.bindingId)?.label ?? "Previous pairing"} · {states[item.state]}</small>
         <p dir="auto">{item.text}</p>
         {item.response && <p dir="auto"><strong>Agent response </strong>{item.response}</p>}
-        {item.state === "queued" && <button type="button" disabled={busy} onClick={() => run(async () => {
+        {(item.state === "queued" || (item.state === "acknowledged" && !item.response)) && <button type="button" disabled={busy} onClick={() => run(async () => {
           await invoke("cancel_feedback", { scope, id: item.id });
           setFeedback((current) => ({ ...current, items: current.items.map((entry) =>
             entry.id === item.id ? { ...entry, state: "cancelled" } : entry) }));

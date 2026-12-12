@@ -1,13 +1,15 @@
 import "./excalidraw-assets";
+import { invoke } from "@tauri-apps/api/core";
 import { CaptureUpdateAction, convertToExcalidrawElements, Excalidraw, FONT_FAMILY, getDataURL, isElementLink } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
 import { useLayoutEffect, useState, useRef, type MutableRefObject } from "react";
 import type { ExcalidrawElement, OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types";
-import type { AppState, BinaryFileData, ExcalidrawImperativeAPI, LibraryItems, UIOptions } from "@excalidraw/excalidraw/types";
+import type { AppState, BinaryFileData, BinaryFiles, ExcalidrawImperativeAPI, LibraryItems, UIOptions } from "@excalidraw/excalidraw/types";
 import { id, type Card, type Change, type ExcalidrawScene, type Id } from "../model";
 import type { Board, View } from "./board";
-import { emptySelection, geometry, removeSelection, topmost } from "./editing";
+import { emptySelection, geometry, removeObjects, topmost } from "./editing";
 import { cardElements, cardId, composeScene, edgeId, isTypedId, penWidthScale, sceneAppState, snapshotScene } from "./scene";
+import { ImageBudget, imagePolicy } from "./image-budget";
 
 const libraryKey = "raqsh.excalidraw.library";
 
@@ -23,7 +25,7 @@ function openDrawingLibrary(): LibraryItems {
 const options: UIOptions = {
   canvasActions: { export: false, saveAsImage: false, loadScene: false, saveToActiveFile: false,
     clearCanvas: false, toggleTheme: false },
-  tools: { image: true },
+  tools: { image: false },
 };
 
 const toolTypes = {
@@ -45,6 +47,7 @@ type Props = {
   active: MutableRefObject<boolean>;
   controller: MutableRefObject<ExcalidrawImperativeAPI | null>;
   sync: MutableRefObject<(() => void) | undefined>;
+  chooseImage: MutableRefObject<(() => void) | undefined>;
   selection: BoardSelection;
   view: MutableRefObject<View>;
   tool: Tool;
@@ -81,24 +84,45 @@ export default function EditorSurface(props: Props) {
   const nativeTool = useRef("");
   const synchronizedTool = useRef<Tool>();
   const lastZoom = useRef(100);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const insertingImage = useRef(false);
+  const [images] = useState(() => new ImageBudget((mime, data) => invoke<[number, number]>("inspect_scene_image", { mime, data })));
+  const [registry, setRegistry] = useState<{ version: number; focus: boolean; state?: Partial<AppState> }>({ version: 0, focus: true });
 
   function geometryKey() {
     return board.nodes.map(({ id, x, y, width, height }) => [id, x, y, width, height].join(":"))
       .concat(board.edges.map(({ id, from, to, kind }) => [id, from, to, kind].join(":"))).join("|");
   }
 
-  const [initial] = useState(() => () => {
+  function initial() {
+    const { scene } = current.current;
     typedGeometry.current = geometryKey();
     typed.current = cardElements(board.nodes, board.edges);
     return {
-      elements: structuredClone(composeScene(typed.current, props.scene)),
-      files: props.scene.files,
+      elements: structuredClone(composeScene(typed.current, scene)),
+      files: structuredClone(scene.files),
       libraryItems: openDrawingLibrary(),
-      appState: { ...sceneAppState(props.scene), currentItemFontFamily: FONT_FAMILY.Excalifont,
+      appState: { ...sceneAppState(scene), currentItemFontFamily: FONT_FAMILY.Excalifont,
         currentItemFontSize: 17, currentItemRoughness: 0, currentItemStrokeColor: "#1b1b19",
-        currentItemStrokeWidth: 2, currentItemRoundness: "sharp" as const },
+        currentItemStrokeWidth: 2, currentItemRoundness: "sharp" as const, ...registry.state },
     };
-  });
+  }
+
+  function compactImages(api: ExcalidrawImperativeAPI, files: BinaryFiles, state: AppState) {
+    if (Object.keys(api.getFiles()).every((id) => Object.hasOwn(files, id))) return false;
+    // The pinned SDK only adds files through its public API. A fresh canvas
+    // releases its file registry and decoded cache. Raqsh owns undo history.
+    cancelAnimationFrame(drawingFrame.current);
+    drawingFrame.current = 0;
+    initialized.current = false;
+    synchronizedTool.current = undefined;
+    controller.current = null;
+    const savedState = Object.fromEntries(Object.entries(state).filter(([key]) => key.startsWith("currentItem")));
+    const { scrollX, scrollY, zoom, openSidebar, activeTool } = state;
+    const focus = !!current.current.container.current?.contains(document.activeElement);
+    setRegistry(({ version }) => ({ version: version + 1, focus, state: { ...savedState, scrollX, scrollY, zoom, openSidebar, activeTool } }));
+    return true;
+  }
 
   function acceptProjection(api: ExcalidrawImperativeAPI, state = api.getAppState()) {
     const elements = api.getSceneElements();
@@ -135,8 +159,9 @@ export default function EditorSurface(props: Props) {
       && Object.keys(selected).every((key) => state.selectedElementIds[key]);
     model.current = scene;
     if (changed || force) {
+      if (compactImages(api, scene.files, state)) return;
       const loaded = api.getFiles();
-      const files = Object.values(scene.files).filter((file) => loaded[file.id]?.dataURL !== file.dataURL);
+      const files = Object.values(scene.files).filter((file) => !Object.hasOwn(loaded, file.id)).map((file) => ({ ...file }));
       if (files.length) api.addFiles(files);
       api.updateScene({ elements: structuredClone(composeScene(typed.current, scene)),
         appState: { ...sceneAppState(scene), selectedElementIds: selected }, captureUpdate: CaptureUpdateAction.NEVER });
@@ -192,13 +217,7 @@ export default function EditorSurface(props: Props) {
       if (!live.has(key)) removed.edges.add(edge.id);
       else if (state.selectedElementIds[key]) selected.edges.add(edge.id);
     }
-    const changes = removeSelection(board, removed).changes.map((change) => {
-      if (change.type !== "setNode") return change;
-      const next = moved.get(change.node.id);
-      if (!next) return change;
-      moved.delete(next.id);
-      return { type: "setNode", node: { ...next, parent: change.node.parent } } as const;
-    });
+    const changes = removeObjects(board, removed);
     for (const node of moved.values()) changes.unshift({ type: "setNode", node });
     const next = snapshotScene(settled.current, elements, api.getFiles(), state);
     for (const element of next.elements) if (state.selectedElementIds[element.id]) selected.elements.add(element.id);
@@ -207,15 +226,16 @@ export default function EditorSurface(props: Props) {
       else if (!changes.length && !resetTyped) {
         model.current = next;
         settled.current = next;
+        compactImages(api, next.files, state);
       }
     } else {
       if (!sameSelection(selected, selection)) onSelection(selected);
       if (resetTyped) {
         onNotice("Task cards use the board's card style.");
         sync(true);
-      }
+      } else compactImages(api, scene.files, state);
     }
-    api.history.clear();
+    if (api === controller.current) api.history.clear();
     onSettle();
   }
 
@@ -248,8 +268,12 @@ export default function EditorSurface(props: Props) {
       initialized.current = true;
       model.current = current.current.scene;
       acceptProjection(controller.current);
-      current.current.onReady();
-      container.current?.querySelector<HTMLElement>(".excalidraw")?.focus({ preventScroll: true });
+      if (registry.version && state.activeTool.type === toolTypes[current.current.tool]) {
+        nativeTool.current = state.activeTool.type;
+        synchronizedTool.current = current.current.tool;
+      }
+      if (registry.version === 0) current.current.onReady();
+      if (registry.focus) container.current?.querySelector<HTMLElement>(".excalidraw")?.focus({ preventScroll: true });
       sync();
     } else if (state.activeTool.type !== nativeTool.current) {
       const tool = (Object.keys(toolTypes) as Tool[]).find((key) => toolTypes[key] === state.activeTool.type);
@@ -264,6 +288,7 @@ export default function EditorSurface(props: Props) {
 
   useLayoutEffect(() => {
     props.sync.current = settle;
+    props.chooseImage.current = () => imageInput.current?.click();
     sync();
   });
   useLayoutEffect(() => () => cancelAnimationFrame(drawingFrame.current), []);
@@ -279,18 +304,27 @@ export default function EditorSurface(props: Props) {
 
   async function dropImage(file: File, x: number, y: number) {
     const api = controller.current;
-    if (!api || active.current || !props.canEdit() || props.readOnly) return;
-    if (!/^image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|jfif|svg\+xml)$/.test(file.type) || file.size > 4 * 1024 * 1024) {
-      props.onNotice("Drop a supported image up to 4 MiB, or use Insert image.");
+    if (!api || active.current || insertingImage.current || !props.canEdit() || props.readOnly) return;
+    if (!imagePolicy.mimeTypes.includes(file.type) || file.size > imagePolicy.maxFileBytes) {
+      props.onNotice("Choose a PNG, JPEG, GIF, WebP, AVIF or SVG image up to 4 MiB.");
       return;
     }
+    insertingImage.current = true;
     try {
       const dataURL = await getDataURL(file);
+      const fileId = id() as BinaryFileData["id"];
+      const incoming = { id: fileId, dataURL, mimeType: file.type as BinaryFileData["mimeType"], created: Date.now() };
+      const loaded = api.getFiles();
+      await images.check(loaded, { [fileId]: incoming });
+      if (!canInsert(api, loaded)) return;
       const image = new Image();
       image.src = dataURL;
       await image.decode();
-      if (api !== controller.current || active.current || !current.current.canEdit() || current.current.readOnly) return;
-      const fileId = id() as BinaryFileData["id"];
+      if (!canInsert(api, loaded)) return;
+      if (Math.max(image.naturalWidth, image.naturalHeight) > imagePolicy.maxDimension ||
+        image.naturalWidth * image.naturalHeight > imagePolicy.maxPixels) {
+        throw new Error("Image dimensions exceed the drawing limit.");
+      }
       const scale = Math.min(1, 600 / Math.max(image.naturalWidth, image.naturalHeight));
       const elements = api.getSceneElements();
       const frame = topmost(elements, (element) => element.type === "frame" && x >= element.x && y >= element.y
@@ -299,17 +333,36 @@ export default function EditorSurface(props: Props) {
         type: "image", x, y, width: image.naturalWidth * scale, height: image.naturalHeight * scale,
         status: "saved", fileId,
       }]);
-      api.addFiles([{ id: fileId, dataURL, mimeType: file.type as BinaryFileData["mimeType"], created: Date.now() }]);
+      api.addFiles([incoming]);
       api.updateScene({ elements: [...elements, { ...element, frameId: frame?.id ?? null }],
         appState: { selectedElementIds: { [element.id]: true } }, captureUpdate: CaptureUpdateAction.NEVER });
-    } catch {
-      props.onNotice("Could not open the dropped image.");
+    } catch (error) {
+      props.onNotice(`Could not insert image. ${String(error)}`);
+    } finally {
+      insertingImage.current = false;
     }
+  }
+
+  function canInsert(api: ExcalidrawImperativeAPI, loaded: BinaryFiles) {
+    return api === controller.current && api.getFiles() === loaded && !active.current && current.current.canEdit() && !current.current.readOnly;
+  }
+
+  function dropAtCenter(file?: File) {
+    const rect = current.current.container.current?.getBoundingClientRect();
+    const view = current.current.view.current;
+    if (file && rect) void dropImage(file, (rect.width / 2 - view.x) / view.zoom, (rect.height / 2 - view.y) / view.zoom);
   }
 
   return <div className={`lean-canvas excalidraw-surface tool-${props.tool}`} ref={props.container}
     data-board-surface data-typed-selection={!!(props.selection.cards.size || props.selection.edges.size)} role="region" aria-label="Drawing canvas" aria-describedby="board-keyboard-summary"
     onDragOver={(event) => event.preventDefault()}
+    onPasteCapture={(event) => {
+      const file = event.clipboardData.files[0];
+      if (!file) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dropAtCenter(file);
+    }}
     onDropCapture={(event) => {
       // The SDK treats PNGs with scene metadata as imports that replace the
       // whole canvas. Insert local images without replacing task proxies.
@@ -346,8 +399,34 @@ export default function EditorSurface(props: Props) {
       event.stopPropagation();
       props.onEditCard(card);
     }}>
-    <Excalidraw excalidrawAPI={(api) => { controller.current = api; }} initialData={initial} onChange={change}
+    <input ref={imageInput} type="file" accept={imagePolicy.mimeTypes.join(",")} hidden onChange={(event) => {
+      const file = event.currentTarget.files?.[0];
+      event.currentTarget.value = "";
+      dropAtCenter(file);
+    }} />
+    <Excalidraw key={registry.version} excalidrawAPI={(api) => { controller.current = api; }} initialData={initial} onChange={change}
       UIOptions={options} theme={props.dark ? "dark" : "light"} viewModeEnabled={props.readOnly}
+      onPaste={async ({ files, elements }) => {
+        if (elements?.some((element) => element.type === "embeddable" || element.type === "iframe")) {
+          current.current.onNotice("The drawing contains an unsupported embedded item.");
+          return false;
+        }
+        if (!files) return true;
+        const api = controller.current;
+        if (!api || insertingImage.current) return false;
+        const loaded = api.getFiles();
+        if (!canInsert(api, loaded)) return false;
+        insertingImage.current = true;
+        try {
+          await images.check(loaded, files);
+          return canInsert(api, loaded);
+        } catch (error) {
+          current.current.onNotice(`Could not paste drawing images. ${String(error)}`);
+          return false;
+        } finally {
+          insertingImage.current = false;
+        }
+      }}
       aiEnabled={false} validateEmbeddable={false} onLinkOpen={(element, event) => {
         event.preventDefault();
         const api = controller.current;
@@ -367,7 +446,7 @@ export default function EditorSurface(props: Props) {
         const ids = new Set(existing.map((item) => item.id));
         return next.filter((item) => ids.has(item.id) || (!item.customData?.raqshCard && !item.customData?.raqshEdge));
       }}
-      autoFocus onPointerDown={() => { pointer.current = active.current = true; }}
+      autoFocus={registry.focus} onPointerDown={() => { pointer.current = active.current = true; }}
       onPointerUp={() => { pointer.current = false; queueSettle(); }} />
   </div>;
 }

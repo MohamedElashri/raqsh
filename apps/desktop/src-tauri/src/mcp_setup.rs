@@ -4,13 +4,21 @@ use raqsh_harnesses::{
 };
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     env, fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::LazyLock,
     time::Duration,
 };
-use tokio::{process::Command, time::timeout};
+use tokio::{process::Command, sync::Mutex, time::timeout};
+
+static REGISTRATIONS: LazyLock<HashMap<&'static str, Mutex<()>>> = LazyLock::new(|| {
+    registered_harnesses()
+        .map(|harness| (harness.id, Mutex::new(())))
+        .collect()
+});
 
 #[derive(Serialize)]
 pub struct Client {
@@ -175,11 +183,18 @@ async fn run(harness: &Harness, command: &mut Command) -> Result<(), String> {
     }
 }
 
-pub async fn configure(library: &Path, binding: Id, harness: &Harness) -> Result<(), String> {
+pub async fn configure(
+    library: &Path,
+    binding: Id,
+    harness: &Harness,
+    confirm: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
     let automatic = harness
         .automatic
         .as_ref()
         .ok_or_else(|| format!("Use MCP configuration to set up {}.", harness.name))?;
+    let _guard = REGISTRATIONS[harness.id].lock().await;
+    confirm.await?;
     let registration = marker(library, binding, harness);
     if registration.is_file() {
         return Ok(());
@@ -237,6 +252,7 @@ async fn remove(library: &Path, binding: Id, harness: &Harness) -> Result<(), St
 pub async fn unregister(library: &Path, binding: Id) -> Result<(), String> {
     let mut failures = Vec::new();
     for harness in registered_harnesses() {
+        let _guard = REGISTRATIONS[harness.id].lock().await;
         if let Err(error) = remove(library, binding, harness).await {
             failures.push(error);
         }
@@ -246,4 +262,33 @@ pub async fn unregister(library: &Path, binding: Id) -> Result<(), String> {
     } else {
         Err(format!("Access was revoked. {}", failures.join(" ")))
     }
+}
+
+pub fn local_pairing_ids(library: &Path) -> std::io::Result<Vec<Id>> {
+    let path = library.join("pairings");
+    let directory = match fs::symlink_metadata(&path) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if !directory.is_dir()
+        || directory.uid() != board_ipc::uid()
+        || directory.mode() & 0o777 != 0o700
+    {
+        return Err(std::io::Error::other("Invalid local pairing directory."));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(path)? {
+        let name = entry?.file_name();
+        let Some((id, kind)) = name.to_str().and_then(|name| name.split_once('.')) else {
+            continue;
+        };
+        let kind = kind.strip_suffix(".pending").unwrap_or(kind);
+        if (kind == "json" || registered_harnesses().any(|harness| harness.id == kind))
+            && let Ok(id) = Id::parse_str(id)
+        {
+            ids.insert(id);
+        }
+    }
+    Ok(ids.into_iter().collect())
 }

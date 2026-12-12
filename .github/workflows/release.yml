@@ -7,10 +7,6 @@ on:
         description: Existing version tag to release
         required: true
         type: string
-      draft:
-        description: Create a draft for testing before publishing
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -20,7 +16,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  source:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      key: ${{ steps.tag.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$GITHUB_REF_PROTECTED" = true
+          commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          version=$(git show "$commit:apps/desktop/src-tauri/Cargo.toml" | sed -n 's/^version = "\([^"]*\)"$/\1/p')
+          test "$RELEASE_TAG" = "v$version"
+          git grep -q -e '"--release-metadata"' "$commit" -- apps/desktop/src-tauri/src/main.rs ||
+            { echo "Use a fresh tag with the signed release metadata contract." >&2; exit 1; }
+          test "$(git show "$commit:branding/edition.json" | jq -er .id)" = noncommercial
+          test "$(git show "$commit:site/static/keys/raqsh-minisign.pub")" = "$(sh scripts/release-key.sh minisign)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "key=$(sh scripts/release-key.sh tauri)" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: source
     strategy:
       fail-fast: false
       matrix:
@@ -28,11 +54,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
-      RAQSH_UPDATER_PUBLIC_KEY: ${{ vars.RAQSH_UPDATER_PUBLIC_KEY }}
+      RAQSH_UPDATER_PUBLIC_KEY: ${{ needs.source.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -44,7 +70,7 @@ jobs:
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/desktop/src-tauri/Cargo.toml)
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$RELEASE_TAG" = "v$version"
-          : "${RAQSH_UPDATER_PUBLIC_KEY:?Set the repository variable to the Tauri updater public key}"
+          : "${RAQSH_UPDATER_PUBLIC_KEY:?The source job must provide the pinned Tauri public key}"
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           pnpm install --frozen-lockfile
           rustup show
@@ -52,7 +78,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev librsvg2-dev minisign
       - name: Run unit tests on the tagged source
         run: pnpm test:unit
       - name: Run macOS live tests before signing
@@ -64,12 +90,17 @@ jobs:
           pnpm desktop:build
           pnpm desktop:bundle --bundles deb,rpm
           mkdir release-assets
+          target/release/raqsh --release-metadata > release-assets/RELEASE-METADATA
           cp target/release/bundle/deb/*.deb release-assets/raqsh-linux-x86_64.deb
+          dpkg-deb --fsys-tarfile release-assets/raqsh-linux-x86_64.deb | tar -xOf - ./usr/bin/raqsh > "$RUNNER_TEMP/raqsh-package"
+          chmod 700 "$RUNNER_TEMP/raqsh-package"
+          "$RUNNER_TEMP/raqsh-package" --release-metadata | cmp - release-assets/RELEASE-METADATA
           cp target/release/bundle/rpm/*.rpm release-assets/raqsh-linux-x86_64.rpm
           bash scripts/bundle-linux-user.sh \
             release-assets/raqsh-linux-x86_64.deb release-assets/raqsh-linux-x86_64.tar.gz
           python3 bench/scripts/linux-user-install.py release-assets/raqsh-linux-x86_64.tar.gz \
-            --legacy-deb release-assets/raqsh-linux-x86_64.deb
+            --legacy-deb release-assets/raqsh-linux-x86_64.deb \
+            --release-metadata release-assets/RELEASE-METADATA
       - name: Smoke-test Debian and RPM installation
         if: runner.os == 'Linux'
         run: |
@@ -99,63 +130,81 @@ jobs:
           done
           codesign --verify --deep --strict "$app"
           mkdir release-assets
+          "$app/Contents/MacOS/raqsh" --release-metadata > release-assets/RELEASE-METADATA-MACOS
           ditto -c -k --keepParent "$app" release-assets/raqsh-macos-universal.zip
           COPYFILE_DISABLE=1 tar -czf "$PWD/release-assets/raqsh-macos-universal.app.tar.gz" -C "$(dirname "$app")" "$(basename "$app")"
           staged=$(mktemp -d)
           trap 'rm -rf "$staged"' EXIT
           tar -xzf release-assets/raqsh-macos-universal.app.tar.gz -C "$staged"
           codesign --verify --deep --strict "$staged/Raqsh.app"
-      - name: Sign update packages with the release version
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          : "${TAURI_SIGNING_PRIVATE_KEY:?Set the Tauri updater signing key secret}"
-          shopt -s nullglob
-          packages=(release-assets/*.deb release-assets/*.rpm release-assets/*.app.tar.gz)
-          test "${#packages[@]}" -gt 0
-          for package in "${packages[@]}"; do
-            pnpm exec tauri signer sign --app-version "${RELEASE_TAG#v}" "$package"
-            test -s "$package.sig"
-          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.os }}
+          name: unsigned-${{ needs.source.outputs.commit }}-${{ matrix.os }}
           path: release-assets/
           if-no-files-found: error
 
-  publish:
-    needs: build
+  sign:
+    needs: [source, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: write
+    environment: release-signing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
+          pattern: unsigned-${{ needs.source.outputs.commit }}-*
           path: release-assets
           merge-multiple: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-      - name: Create the GitHub release
+      - name: Install release verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          npm install --global --ignore-scripts @tauri-apps/cli@2.12.6
+      - name: Sign approved packages and manifest
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
+          RAQSH_UPDATER_PUBLIC_KEY: ${{ needs.source.outputs.key }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.RAQSH_RELEASE_SIGNING_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.RAQSH_RELEASE_SIGNING_PASSWORD }}
+        run: |
+          cmp release-assets/RELEASE-METADATA release-assets/RELEASE-METADATA-MACOS
+          rm release-assets/RELEASE-METADATA-MACOS
+          bash scripts/sign-release.sh "$RELEASE_TAG" "$RELEASE_COMMIT" release-assets
+          sh scripts/verify-release-assets.sh "$(sh scripts/release-key.sh minisign)" "$RELEASE_TAG" release-assets
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-${{ needs.source.outputs.commit }}
+          path: release-assets/
+          if-no-files-found: error
+
+  draft:
+    needs: [source, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-${{ needs.source.outputs.commit }}
+          path: release-assets
+      - name: Install release verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+      - name: Upload and verify the draft
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
-          RELEASE_DRAFT: ${{ inputs.draft }}
-          RAQSH_UPDATER_PUBLIC_KEY: ${{ vars.RAQSH_UPDATER_PUBLIC_KEY }}
-        run: |
-          node scripts/release-update.mjs "$RELEASE_TAG" release-assets
-          cp install.sh release-assets/install.sh
-          cd release-assets
-          assets=(install.sh raqsh-linux-x86_64.deb raqsh-linux-x86_64.rpm raqsh-linux-x86_64.tar.gz raqsh-macos-universal.zip raqsh-macos-universal.app.tar.gz latest.json)
-          sha256sum "${assets[@]}" > SHA256SUMS
-          options=(--verify-tag --generate-notes)
-          if [[ "$RELEASE_DRAFT" == true ]]; then options+=(--draft); fi
-          gh release create "$RELEASE_TAG" "${options[@]}" "${assets[@]}" SHA256SUMS
+          RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
+        run: bash scripts/stage-release.sh draft release-assets

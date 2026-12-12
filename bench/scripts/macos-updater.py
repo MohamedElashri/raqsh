@@ -2,6 +2,9 @@
 """Verify user-initiated check, signature validation, install, and relaunch on macOS."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
+from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,6 +49,7 @@ def main(desktop, helper):
     with tempfile.TemporaryDirectory(prefix="raqsh-updater-", dir="/tmp") as directory:
         root = Path(directory).resolve()
         (root / "runtime").mkdir(mode=0o700)
+        (root / "project").mkdir(mode=0o700)
         initial = root / "Raqsh Fixture.app"
         replacement = root / "build" / initial.name
         bundle(initial, desktop, helper, "0.0.0")
@@ -57,6 +61,18 @@ def main(desktop, helper):
         run("pnpm", "exec", "tauri", "signer", "generate", "--ci", "--write-keys", key)
         run("pnpm", "exec", "tauri", "signer", "sign", "--private-key-path", key, "--app-version", "999.0.0", payload)
         signature = (root / f"{asset}.sig").read_text().strip()
+        metadata = b"version=999.0.0\nschema=999\n"
+        checksums = root / "SHA256SUMS"
+        checksums.write_text(
+            f"{hashlib.sha256(metadata).hexdigest()}  RELEASE-METADATA\n"
+            f"{hashlib.sha256(payload.read_bytes()).hexdigest()}  {asset}\n"
+        )
+        run("pnpm", "exec", "tauri", "signer", "sign", "--private-key-path", key, checksums)
+        support = {
+            "/download/v999.0.0/RELEASE-METADATA": metadata,
+            "/download/v999.0.0/SHA256SUMS": checksums.read_bytes(),
+            "/download/v999.0.0/SHA256SUMS.minisig": base64.b64decode(checksums.with_suffix(".sig").read_text()),
+        }
         cert, cert_key = root / "cert.pem", root / "cert.key"
         run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
             "-keyout", cert_key, "-out", cert)
@@ -75,6 +91,8 @@ def main(desktop, helper):
                     }}).encode()
                 elif self.path == asset_path:
                     body = b"corrupted package" if requests.count(asset_path) == 1 else archive
+                elif self.path in support:
+                    body = support[self.path]
                 else:
                     self.send_error(404)
                     return
@@ -95,11 +113,12 @@ def main(desktop, helper):
             log_path = root / "app.log"
             env = dict(os.environ, RAQSH_RUNTIME_DIR=str(root / "runtime"),
                        RAQSH_TEST_LIBRARY=str(root / "library"),
+                       RAQSH_BENCH_PROJECT=str(root / "project"),
                        RAQSH_TEST_UPDATE_PORT=str(server.server_port),
                        RAQSH_TEST_UPDATE_KEY=(root / "fixture.key.pub").read_text().strip())
             try:
                 with log_path.open("wb") as log, subprocess.Popen(
-                    [initial / "Contents/MacOS/raqsh", "--macos-live=updater", f"--update-fixture-result={result}"],
+                    [initial / "Contents/MacOS/raqsh", "--macos-live=updater", "--fixture=empty"],
                     env=env, stdout=log, stderr=subprocess.STDOUT,
                 ) as app:
                     try:
@@ -111,12 +130,14 @@ def main(desktop, helper):
                                 require(not requests, "Opening About contacted the update server")
                                 observed_idle = True
                             require('"event":"fail"' not in output, output)
-                            if result.is_file():
+                            if result.is_file() and result.read_text() == "reopened existing board":
                                 break
                             time.sleep(0.04)
-                        require(result.is_file(), f"Raqsh did not relaunch after installing the update.\n{log_path.read_text()}")
+                        require(result.is_file() and result.read_text() == "reopened existing board",
+                                f"The replacement app did not reopen its existing board.\n{log_path.read_text()}")
                         require(app.wait(timeout=5) == 0, "The previous Raqsh process failed to exit")
-                        require(observed_idle and requests == ["/latest.json", asset_path, asset_path], requests)
+                        expected = Counter({"/latest.json": 3, asset_path: 3, **dict.fromkeys(support, 3)})
+                        require(observed_idle and Counter(requests) == expected, requests)
                         require('"event":"updater-installed"' in log_path.read_text(), "The install action did not finish")
                         require((initial / "Contents/Resources/update-fixture").is_file(), "The bundle was not replaced")
                         run("codesign", "--verify", "--deep", "--strict", initial)

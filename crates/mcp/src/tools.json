@@ -52,7 +52,7 @@
   },
   {
     "name": "board_get",
-    "description": "Read a typed nodes or edges page. Pass the returned semanticRevision as revision on later pages, including the first page of another section. Or read committed operations after sinceRevision.",
+    "description": "Read a typed nodes or edges page. Pass the returned semanticRevision as revision on later pages, including the first page of another section. Use sinceRevision for retained deltas after pairing. If the server returns snapshot_required, read a fresh nodes and edges snapshot before continuing.",
     "inputSchema": {
       "type": "object",
       "properties": {

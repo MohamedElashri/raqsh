@@ -344,7 +344,7 @@ def exercise(launch, parent, binary, root, native):
         assert exists(session, task_selector)
         assert "checkpoint 2" in session.evaluate('return document.querySelector("[data-drawing-save]").textContent;')
         stale = native_invoke(session, "save_drawing", saved["input"])
-        assert "no longer owns" in stale["error"]
+        assert "no longer owns" in stale["error"]["message"]
         drawing = tracked(session, "open_board")[-1]["result"]["drawing"]
         assert [label["text"] for label in drawing["labels"]] == ["Committed annotation", "Flush retry"]
         assert len(drawing["strokes"]) == 1

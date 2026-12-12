@@ -1,6 +1,6 @@
 [package]
 name = "raqsh"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 publish = false
 
@@ -19,9 +19,15 @@ serde_json.workspace = true
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "sync", "net", "io-util", "time", "macros", "process"] }
 tauri = { version = "=2.12.7", default-features = false, features = ["wry", "x11", "compression"] }
 tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["native-tls", "zip"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls"] }
+base64 = "=0.22.1"
+minisign-verify = "=0.3.0"
+semver = "=1.0.28"
+sha2 = "=0.11.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "=0.18.2", default-features = false }
+tempfile = "=3.27.0"
 webkit2gtk = { version = "=2.0.2", default-features = false, features = ["v2_16"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

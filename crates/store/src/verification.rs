@@ -4,6 +4,9 @@ use board_domain::{
     verification::{CardVerification, MAX_VERIFICATIONS, VerificationDraft},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS card_verifications (
@@ -15,6 +18,16 @@ CREATE TABLE IF NOT EXISTS card_verifications (
     PRIMARY KEY (board_id, id)
 ) WITHOUT ROWID, STRICT;
 ";
+const ARCHIVED: &str = "board_id=?1 AND NOT EXISTS (
+    SELECT 1 FROM nodes n WHERE n.board_id=card_verifications.board_id AND n.id=card_verifications.card_id
+)";
+
+#[derive(Serialize)]
+pub struct ArchivedVerification {
+    pub count: usize,
+    pub token: String,
+    pub cleared: bool,
+}
 
 // Keep evidence with a deleted card's identity so restoring the card also restores its evidence.
 impl Store {
@@ -54,6 +67,57 @@ impl Store {
             scope.board_id,
         )?;
         Ok(records)
+    }
+
+    pub fn archived_verification(
+        &mut self,
+        scope: Scope,
+        expected: Option<&str>,
+    ) -> Result<ArchivedVerification> {
+        self.scoped(scope)?;
+        let board = scope.board_id.to_string();
+        let mut hash = Sha256::new();
+        let mut bytes = 0;
+        let mut count = 0;
+        let tx = self.db.transaction()?;
+        {
+            let mut query = tx.prepare(&format!(
+                "SELECT body FROM card_verifications WHERE {ARCHIVED} ORDER BY id"
+            ))?;
+            let mut rows = query.query([&board])?;
+            while let Some(row) = rows.next()? {
+                let body: String = row.get(0)?;
+                bytes += body.len() + 1;
+                count += 1;
+                hash.update(body.as_bytes());
+                hash.update(b"\n");
+            }
+        }
+        let mut token = String::new();
+        for byte in hash.finalize() {
+            write!(token, "{byte:02x}")?;
+        }
+        let cleared = expected == Some(token.as_str());
+        if cleared && count > 0 {
+            let updated = now();
+            tx.execute(
+                &format!("DELETE FROM card_verifications WHERE {ARCHIVED}"),
+                [&board],
+            )?;
+            tx.execute(
+                "UPDATE boards SET updated_at=?1 WHERE id=?2",
+                params![i64::try_from(updated)?, board],
+            )?;
+            tx.commit()?;
+            let active = self.active.as_mut().expect("scoped active board");
+            active.semantic_bytes -= bytes;
+            active.board.updated_at = updated;
+        }
+        Ok(ArchivedVerification {
+            count,
+            token,
+            cleared,
+        })
     }
 
     fn verification_record(&self, board: Id, id: Id) -> Result<Option<CardVerification>> {
@@ -98,7 +162,7 @@ impl Store {
             |row| row.get::<_, i64>(0),
         )?;
         if usize::try_from(count)? >= MAX_VERIFICATIONS {
-            return Err("This board reached its limit of 1,024 verification records.".into());
+            return Err("This board reached its limit of 1,024 verification records. Remove checks or clear deleted-card checks in Review summary.".into());
         }
         let bytes = entry_bytes(&record)?;
         check_budget(active.semantic_bytes + bytes, active.drawing_bytes)?;
