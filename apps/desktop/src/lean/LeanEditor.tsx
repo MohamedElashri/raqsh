@@ -485,7 +485,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
   }
 
   function addCard() {
-    if (edit || active.current || !canEdit()) return;
+    if (edit || readOnly || locked.current || active.current || semantic.current || failed.current) return;
     const camera = view.current;
     const shift = 32 * (board.nodes.length % 7);
     const at: Point = [geometry((70 + shift - camera.x) / camera.zoom), geometry((90 + shift - camera.y) / camera.zoom)];
@@ -828,7 +828,7 @@ export default function LeanEditor({ opened, fitOnOpen, registerClose, onClose, 
       <details ref={menu} className="board-header">
         <summary className="board-control" aria-label="Board menu" title="Board menu"><Icon name="menu" size={16} /></summary>
         <div className="board-menu">
-          <button type="button" disabled={unavailable} onClick={() => { closeDisclosure(menu.current); addCard(); }}><Icon name="add" size={16} />Add card</button>
+          <button type="button" disabled={pending || readOnly} onClick={() => { closeDisclosure(menu.current); addCard(); }}><Icon name="add" size={16} />Add card</button>
           <button type="button" data-menu-history="undo" disabled={unavailable || !undoHistory.current.length}
             onClick={() => { closeDisclosure(menu.current); changeHistory(); }}><Icon name="undo" size={16} />Undo</button>
           <button type="button" disabled={unavailable || !redoHistory.current.length}
