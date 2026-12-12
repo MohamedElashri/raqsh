@@ -1,60 +1,32 @@
 # Install Raqsh on Linux without sudo
 
-Raqsh’s user archive is for x86-64 Linux. The machine needs the system GTK 3 and WebKitGTK 4.1 runtime libraries already installed. Raqsh’s board data stays in your normal app data directory across install methods.
+Raqsh’s user archive is for x86-64 Linux. The machine needs the system GTK 3 and WebKitGTK 4.1 runtime libraries. The shell installer uses Minisign to verify releases. Raqsh’s board data stays in your normal app data directory across install methods.
 
 ## Install for your user
 
-Save the signed release installer when available and run it as your regular user with Minisign installed. It picks the user archive when the release includes one. For older releases, it extracts the DEB with `dpkg-deb` or the RPM with `rpm2archive` or `bsdtar`. [Installation and downloads](https://melashri.net/raqsh/#download)
+Use the signed installer from v0.3.1 or later. Replace any installer saved from v0.2.3 or earlier. Download `install.sh`, `SHA256SUMS`, and `SHA256SUMS.minisig` from the same release. Get the [project Minisign key](https://melashri.net/raqsh/keys/raqsh-minisign.pub) from the project website or [the version-controlled key file](../site/static/keys/raqsh-minisign.pub). Its SHA-256 fingerprint, including the final newline, is `23a64998ec4e4026062e8170255d5f02fa6ce59679bf52ed66fdf6db6bb0fb4c`. Compare it with a copy you already trust if you have one. [GitHub releases](https://github.com/MohamedElashri/raqsh/releases)
 
 ```sh
-sh ./install.sh
+RAQSH_TRUSTED_KEY=$(cat raqsh-minisign.pub)
+minisign -Vm SHA256SUMS -x SHA256SUMS.minisig -P "$RAQSH_TRUSTED_KEY" &&
+  awk '$2 == "install.sh"' SHA256SUMS | sha256sum --strict --check &&
+  sh ./install.sh
 ```
 
-The installer adds an app menu entry and puts the command in `~/.local/bin`. Run `sh ./install.sh --system` to install the DEB or RPM through your system package manager.
+The installer puts the app and MCP helper in `~/.local/opt/raqsh`, links `~/.local/bin/raqsh`, and adds an app menu entry. Run `sh ./install.sh --system` to install a verified DEB or RPM through your system package manager.
 
-## Use the Linux archive
+## Install from a downloaded release
 
-Download the Linux `.tar.gz` and `SHA256SUMS` from the same public release. In the download directory, verify the archive before extracting it.
+Put the Linux `.tar.gz`, `RELEASE-METADATA`, `SHA256SUMS`, and `SHA256SUMS.minisig` from one release in a directory. Verify `install.sh` from that release using the steps above. The same command can extract a DEB or RPM for a user installation if those are the only packages in the signed release and the matching extractor is installed.
 
 ```sh
-grep '  raqsh-linux-x86_64\.tar\.gz$' SHA256SUMS | sha256sum --check &&
-  tar -xzf raqsh-linux-x86_64.tar.gz && ./raqsh/bin/raqsh
+sh ./install.sh --from-directory ./raqsh-download
 ```
 
-To add Raqsh to your app menu and install the `raqsh` command, run the installer inside the extracted archive.
-
-```sh
-sh ./raqsh/install.sh
-```
-
-The installer puts the app and MCP helper in `~/.local/opt/raqsh`, links `~/.local/bin/raqsh`, and adds a launcher in the user data directory. If `~/.local/bin` is on your `PATH`, you can start the app with `raqsh` from a terminal. Otherwise use the app menu or the full command path.
+A source checkout of `install.sh` accepts your trusted Minisign key through `RAQSH_INSTALL_PUBLIC_KEY`. Each signed release installer already contains its release tag and key.
 
 ## Update or remove a user installation
 
-Close Raqsh and rerun the website installer to update. For a downloaded archive, verify and extract it in a fresh directory, then run its installer. This replaces the app at the same path, so existing MCP registrations keep working.
+Close Raqsh and verify and run the installer from the newer GitHub release. It replaces the app at the same path, so existing MCP registrations keep working. The installer uses the signed release version and library schema to check compatibility. Use `--allow-downgrade` for an intentional downgrade or to replace a legacy installation whose version is unknown. The library must use a schema supported by the selected release. Managed releases use the public update channel. Earlier separate commercial builds may provide updates through the original Ko-fi order.
 
-To remove the installed app, delete `~/.local/opt/raqsh`, the `~/.local/bin/raqsh` link, and `applications/raqsh-user.desktop` under `${XDG_DATA_HOME:-$HOME/.local/share}`. These are separate from your boards and preferences.
-
-## Extract an older DEB or RPM
-
-For a release that only offers system packages, download the package and the same release’s `SHA256SUMS` and verify the checksum first. Extract into a new directory, then start the app from the extracted `usr/bin` directory. Keep the `usr` tree together so the app can find its MCP helper and resources.
-
-For a DEB, use `dpkg-deb`.
-
-```sh
-grep '  raqsh-linux-x86_64\.deb$' SHA256SUMS | sha256sum --check &&
-  mkdir raqsh-local && dpkg-deb -x raqsh-linux-x86_64.deb raqsh-local &&
-  ./raqsh-local/usr/bin/raqsh
-```
-
-For an RPM, use `rpm2archive` or `bsdtar` from libarchive. The example uses `rpm2archive`.
-
-```sh
-grep '  raqsh-linux-x86_64\.rpm$' SHA256SUMS | sha256sum --check &&
-  mkdir raqsh-local &&
-  rpm2archive --nocompression - < raqsh-linux-x86_64.rpm > raqsh-local/package.tar &&
-  tar -xf raqsh-local/package.tar -C raqsh-local &&
-  ./raqsh-local/usr/bin/raqsh
-```
-
-Update an extracted package by verifying and extracting a newer download locally. The in-app updater for a DEB or RPM uses the system package manager.
+To remove the installed app, delete `~/.local/opt/raqsh`, the `~/.local/bin/raqsh` link, and `applications/raqsh-user.desktop` under `${XDG_DATA_HOME:-$HOME/.local/share}`. These are separate from boards and preferences.

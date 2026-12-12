@@ -11,6 +11,11 @@ const FEEDBACK_PAGE: u32 = 20;
 const DELTA_PAGE: usize = 12;
 const DELTA_BYTES: usize = 512 * 1024;
 const FEEDBACK_LIMIT: u32 = 128;
+const RECEIPT_LIMIT: i64 = 256;
+const RECEIPT_BYTES: i64 = 16 * 1024 * 1024;
+const TERMINAL_FEEDBACK_LIMIT: i64 = 512;
+const AGENT_PROJECT_BOARD_LIMIT: i64 = 128;
+const AGENT_LIBRARY_LIMIT: i64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +24,8 @@ pub struct Binding {
     pub project_id: Id,
     pub board_id: Option<Id>,
     pub label: String,
+    #[serde(skip)]
+    history_after: i64,
 }
 
 #[derive(Serialize)]
@@ -51,6 +58,15 @@ pub struct DeltaPage {
     pub revision: u64,
     pub deltas: Vec<Delta>,
     pub next_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<GraphSnapshot>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphSnapshot {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
 }
 
 #[derive(Serialize)]
@@ -86,7 +102,71 @@ fn binding_row(row: &Row<'_>) -> rusqlite::Result<Binding> {
         project_id: id(row, 1)?,
         board_id: optional_id(row, 2)?,
         label: row.get(3)?,
+        history_after: row.get(4)?,
     })
+}
+
+#[derive(Debug)]
+struct SnapshotRequired;
+
+impl std::fmt::Display for SnapshotRequired {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Read a fresh board snapshot before continuing from this revision.")
+    }
+}
+
+impl std::error::Error for SnapshotRequired {}
+
+pub(super) fn prune_receipts(db: &Connection, board: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM receipts WHERE id IN (
+            SELECT id FROM (
+                SELECT id, row_number() OVER (ORDER BY revision DESC) AS position,
+                       sum(payload_bytes) OVER (ORDER BY revision DESC) AS bytes
+                FROM receipts WHERE board_id=?1
+            ) WHERE position>1 AND (position>?2 OR bytes>?3)
+        )",
+        params![board, RECEIPT_LIMIT, RECEIPT_BYTES],
+    )?;
+    Ok(())
+}
+
+pub(super) fn prune_migrated_history(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM receipts WHERE id IN (
+            SELECT id FROM (
+                SELECT id, row_number() OVER revisions AS position,
+                       sum(payload_bytes) OVER revisions AS bytes
+                FROM receipts WINDOW revisions AS (PARTITION BY board_id ORDER BY revision DESC)
+            ) WHERE position>1 AND (position>?1 OR bytes>?2)
+        )",
+        params![RECEIPT_LIMIT, RECEIPT_BYTES],
+    )?;
+    Ok(())
+}
+
+pub(super) fn prune_migrated_feedback(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM feedback WHERE sequence IN (
+            SELECT sequence FROM (
+                SELECT sequence, row_number() OVER (PARTITION BY board_id ORDER BY terminal_index DESC, sequence DESC) AS position
+                FROM feedback WHERE state='cancelled' OR response_id IS NOT NULL
+            ) WHERE position>?1
+        )",
+        [TERMINAL_FEEDBACK_LIMIT],
+    )?;
+    Ok(())
+}
+
+fn prune_feedback(db: &Connection, board: Id) -> Result<()> {
+    db.execute(
+        "DELETE FROM feedback WHERE sequence IN (
+            SELECT sequence FROM feedback WHERE board_id=?1 AND (state='cancelled' OR response_id IS NOT NULL)
+            ORDER BY terminal_index DESC,sequence DESC LIMIT -1 OFFSET ?2
+        )",
+        params![board.to_string(), TERMINAL_FEEDBACK_LIMIT],
+    )?;
+    Ok(())
 }
 
 fn feedback_row(row: &Row<'_>) -> rusqlite::Result<Feedback> {
@@ -145,7 +225,7 @@ impl std::fmt::Display for EditingLocked {
 }
 impl std::error::Error for EditingLocked {}
 
-fn map_failure(error: Box<dyn std::error::Error + Send + Sync>) -> Failure {
+pub fn map_failure(error: Box<dyn std::error::Error + Send + Sync>) -> Failure {
     if error.is::<Denied>() {
         Failure::new("forbidden", error.to_string())
     } else if error.is::<EditingLocked>() {
@@ -154,6 +234,8 @@ fn map_failure(error: Box<dyn std::error::Error + Send + Sync>) -> Failure {
         error.downcast_ref::<board_domain::Error>()
     {
         Failure::current(*current, error.to_string())
+    } else if error.is::<SnapshotRequired>() {
+        Failure::new("snapshot_required", error.to_string())
     } else if error.is::<rusqlite::Error>() {
         Failure::new(
             "storage",
@@ -186,23 +268,29 @@ impl Store {
         if count >= 64 {
             return Err("This project reached its active pairing limit.".into());
         }
+        let history_after =
+            self.db
+                .query_row("SELECT value FROM history_clock WHERE id=1", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
         self.db.execute(
-            "INSERT INTO bindings (id,project_id,board_id,label,secret_hash,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO bindings (id,project_id,board_id,label,secret_hash,created_at,history_after) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![credential.binding_id.to_string(), scope.project_id.to_string(), board.map(|id| id.to_string()),
-                label, digest(credential).as_slice(), i64::try_from(now())?],
+                label, digest(credential).as_slice(), i64::try_from(now())?, history_after],
         )?;
         Ok(Binding {
             id: credential.binding_id,
             project_id: scope.project_id,
             board_id: board,
             label: label.to_owned(),
+            history_after,
         })
     }
 
     pub fn bindings(&self, scope: Scope) -> Result<Vec<Binding>> {
         self.scoped(scope)?;
         let mut stmt = self.db.prepare(
-            "SELECT id,project_id,board_id,label FROM bindings WHERE project_id=?1 AND (board_id IS NULL OR board_id=?2) AND revoked_at IS NULL ORDER BY created_at,id",
+            "SELECT id,project_id,board_id,label,history_after FROM bindings WHERE project_id=?1 AND (board_id IS NULL OR board_id=?2) AND revoked_at IS NULL ORDER BY created_at,id",
         )?;
         Ok(stmt
             .query_map(
@@ -214,8 +302,8 @@ impl Store {
 
     fn authenticate(&self, credential: &Credential) -> Result<Binding> {
         let (binding, secret): (Binding, Vec<u8>) = self.db.query_row(
-            "SELECT id,project_id,board_id,label,secret_hash FROM bindings WHERE id=?1 AND revoked_at IS NULL",
-            [credential.binding_id.to_string()], |row| Ok((binding_row(row)?, row.get(4)?)),
+            "SELECT id,project_id,board_id,label,history_after,secret_hash FROM bindings WHERE id=?1 AND revoked_at IS NULL",
+            [credential.binding_id.to_string()], |row| Ok((binding_row(row)?, row.get(5)?)),
         ).optional()?.ok_or(Denied)?;
         if !bool::from(secret.as_slice().ct_eq(&digest(credential))) {
             return Err(Denied.into());
@@ -226,7 +314,7 @@ impl Store {
     fn scoped_binding(&self, scope: Scope, binding: Id) -> Result<Binding> {
         self.scoped(scope)?;
         self.db.query_row(
-            "SELECT id,project_id,board_id,label FROM bindings WHERE id=?1 AND project_id=?2 AND (board_id IS NULL OR board_id=?3) AND revoked_at IS NULL",
+            "SELECT id,project_id,board_id,label,history_after FROM bindings WHERE id=?1 AND project_id=?2 AND (board_id IS NULL OR board_id=?3) AND revoked_at IS NULL",
             params![binding.to_string(), scope.project_id.to_string(), scope.board_id.to_string()], binding_row,
         ).optional()?.ok_or_else(|| Denied.into())
     }
@@ -237,17 +325,54 @@ impl Store {
             "UPDATE bindings SET revoked_at=?2 WHERE id=?1 AND revoked_at IS NULL",
             params![binding.to_string(), i64::try_from(now())?],
         )?;
-        tx.execute(
-            "UPDATE feedback SET state='cancelled' WHERE binding_id=?1 AND state='queued'",
-            [binding.to_string()],
-        )?;
+        let board_ids = {
+            let mut statement = tx.prepare("SELECT DISTINCT board_id FROM feedback WHERE binding_id=?1 AND state!='cancelled' AND response_id IS NULL")?;
+            statement
+                .query_map([binding.to_string()], |row| id(row, 0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let terminal = next_history_index(&tx)?;
+        tx.execute("UPDATE feedback SET state='cancelled',terminal_index=?2 WHERE binding_id=?1 AND state!='cancelled' AND response_id IS NULL", params![binding.to_string(), terminal])?;
+        for board in board_ids {
+            prune_feedback(&tx, board)?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn revoke_pairing(&mut self, scope: Scope, binding: Id) -> Result<()> {
-        self.scoped_binding(scope, binding)?;
+        self.scoped(scope)?;
+        let matches: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bindings WHERE id=?1 AND project_id=?2 AND (board_id IS NULL OR board_id=?3))",
+            params![binding.to_string(), scope.project_id.to_string(), scope.board_id.to_string()], |row| row.get(0),
+        )?;
+        if !matches {
+            return Err(Denied.into());
+        }
         self.revoke(binding)
+    }
+
+    pub fn inactive_pairings(&self, candidates: Vec<Id>) -> Result<Vec<Id>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT EXISTS(SELECT 1 FROM bindings WHERE id=?1 AND revoked_at IS NULL)")?;
+        let mut inactive = Vec::new();
+        for id in candidates {
+            if !statement.query_row([id.to_string()], |row| row.get::<_, bool>(0))? {
+                inactive.push(id);
+            }
+        }
+        Ok(inactive)
+    }
+
+    pub(super) fn check_agent_storage(db: &Connection) -> Result<()> {
+        let pages: i64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        let free: i64 = db.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+        let size: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        if pages.saturating_sub(free).saturating_mul(size) >= AGENT_LIBRARY_LIMIT {
+            return Err("The local library reached the 1 GiB limit for paired-client writes. Manage the library from Raqsh.".into());
+        }
+        Ok(())
     }
 
     fn authorize_board(&self, binding: &Binding, board: Id) -> Result<Board> {
@@ -308,6 +433,18 @@ impl Store {
                     }
                     return self.authorize_board(binding, board);
                 }
+                Self::check_agent_storage(&self.db)?;
+                let count: i64 = self.db.query_row(
+                    "SELECT count(*) FROM boards WHERE project_id=?1",
+                    [binding.project_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                if count >= AGENT_PROJECT_BOARD_LIMIT {
+                    return Err(
+                        "This project reached the 128-board limit for paired-client creation."
+                            .into(),
+                    );
+                }
                 let tx = self.db.transaction()?;
                 let board = Self::insert_board(&tx, binding.project_id, title, None)?;
                 tx.execute(
@@ -319,6 +456,7 @@ impl Store {
                         title
                     ],
                 )?;
+                Self::check_agent_storage(&tx)?;
                 tx.commit()?;
                 Ok(board)
             }
@@ -361,15 +499,33 @@ impl Store {
 
     pub fn desktop_deltas(&self, scope: Scope, after: u64) -> Result<DeltaPage> {
         let active = self.scoped(scope)?;
-        self.deltas(scope.board_id, active.board.semantic_revision, after)
+        let revision = active.board.semantic_revision;
+        match self.deltas(scope.board_id, revision, after, -1) {
+            Err(error) if error.is::<SnapshotRequired>() => Ok(DeltaPage {
+                revision,
+                deltas: Vec::new(),
+                next_revision: revision,
+                snapshot: Some(GraphSnapshot {
+                    nodes: active.graph.nodes.values().cloned().collect(),
+                    edges: active.graph.edges.values().cloned().collect(),
+                }),
+            }),
+            page => page,
+        }
     }
 
-    fn deltas(&self, board: Id, revision: u64, after: u64) -> Result<DeltaPage> {
+    fn deltas(
+        &self,
+        board: Id,
+        revision: u64,
+        after: u64,
+        history_after: i64,
+    ) -> Result<DeltaPage> {
         if after > revision {
             return Err(board_domain::Error::Conflict { current: revision }.into());
         }
         let mut stmt = self.db.prepare(
-            "SELECT response FROM receipts WHERE board_id=?1 AND revision>?2 ORDER BY revision LIMIT ?3",
+            "SELECT revision,commit_index,response FROM receipts WHERE board_id=?1 AND revision>?2 ORDER BY revision LIMIT ?3",
         )?;
         let mut rows = stmt.query(params![
             board.to_string(),
@@ -378,23 +534,31 @@ impl Store {
         ])?;
         let mut deltas = Vec::new();
         let mut bytes = 0;
+        let mut next_revision = after;
         while let Some(row) = rows.next()? {
-            let delta = Delta::from(serde_json::from_str::<Receipt>(&row.get::<_, String>(0)?)?);
+            if unsigned(row, 0)? != next_revision + 1 || row.get::<_, i64>(1)? <= history_after {
+                return Err(SnapshotRequired.into());
+            }
+            let delta = Delta::from(serde_json::from_str::<Receipt>(&row.get::<_, String>(2)?)?);
             let size = serde_json::to_vec(&delta)?.len();
             if bytes > 0 && bytes + size > DELTA_BYTES {
                 break;
             }
             if size > board_ipc::MAX_REPLY / 2 {
-                return Err("This revision requires a paginated snapshot.".into());
+                return Err(SnapshotRequired.into());
             }
             bytes += size;
+            next_revision = delta.revision;
             deltas.push(delta);
         }
-        let next_revision = deltas.last().map_or(after, |delta| delta.revision);
+        if deltas.is_empty() && after < revision {
+            return Err(SnapshotRequired.into());
+        }
         Ok(DeltaPage {
             revision,
             deltas,
             next_revision,
+            snapshot: None,
         })
     }
 
@@ -429,11 +593,11 @@ impl Store {
             return Ok(prior);
         }
         let pending: u32 = self.db.query_row(
-            "SELECT count(*) FROM feedback WHERE binding_id=?1 AND board_id=?2 AND state IN ('queued','offered')",
+            "SELECT count(*) FROM feedback WHERE binding_id=?1 AND board_id=?2 AND state!='cancelled' AND response_id IS NULL",
             params![recipient.to_string(), scope.board_id.to_string()], |row| row.get(0),
         )?;
         if pending >= FEEDBACK_LIMIT {
-            return Err("The feedback queue is full for this client and board.".into());
+            return Err("This client has 128 open feedback items on the board. Resolve or cancel an item to queue more.".into());
         }
         Ok(self.db.query_row(
             &format!("INSERT INTO feedback (id,binding_id,board_id,revision,text,state,created_at) VALUES (?1,?2,?3,?4,?5,'queued',?6) RETURNING {FEEDBACK_COLUMNS}"),
@@ -461,11 +625,17 @@ impl Store {
 
     pub fn cancel_feedback(&mut self, scope: Scope, id: Id) -> Result<()> {
         self.scoped(scope)?;
-        let changed = self.db.execute("UPDATE feedback SET state='cancelled' WHERE id=?1 AND board_id=?2 AND state IN ('queued','cancelled')",
-            params![id.to_string(), scope.board_id.to_string()])?;
+        let tx = self.db.transaction()?;
+        let terminal = next_history_index(&tx)?;
+        let changed = tx.execute("UPDATE feedback SET state='cancelled',terminal_index=CASE WHEN state='cancelled' THEN terminal_index ELSE ?3 END WHERE id=?1 AND board_id=?2 AND state IN ('queued','acknowledged','cancelled') AND response_id IS NULL",
+            params![id.to_string(), scope.board_id.to_string(), terminal])?;
         if changed == 0 {
-            return Err("Only queued feedback can be cancelled.".into());
+            return Err(
+                "Only queued feedback or feedback awaiting a response can be cancelled.".into(),
+            );
         }
+        prune_feedback(&tx, scope.board_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -528,6 +698,9 @@ impl Store {
         }
         let text = message(&post.text)?;
         let item = self.recipient_feedback(binding, post.board_id, post.feedback_id)?;
+        if item.state == "cancelled" {
+            return Err("This feedback was cancelled.".into());
+        }
         if item.ack_id != Some(post.ack_id) {
             return Err("The acknowledgement ID does not match this feedback.".into());
         }
@@ -537,10 +710,15 @@ impl Store {
             }
             return Err("This feedback already has a response.".into());
         }
-        Ok(self.db.query_row(
-            &format!("UPDATE feedback SET response_id=?2,response=?3 WHERE id=?1 RETURNING {FEEDBACK_COLUMNS}"),
-            params![post.feedback_id.to_string(), post.operation_id.to_string(), text], feedback_row,
-        )?)
+        let tx = self.db.transaction()?;
+        let terminal = next_history_index(&tx)?;
+        let item = tx.query_row(
+            &format!("UPDATE feedback SET response_id=?2,response=?3,terminal_index=?4 WHERE id=?1 RETURNING {FEEDBACK_COLUMNS}"),
+            params![post.feedback_id.to_string(), post.operation_id.to_string(), text, terminal], feedback_row,
+        )?;
+        prune_feedback(&tx, post.board_id)?;
+        tx.commit()?;
+        Ok(item)
     }
 
     pub fn bridge(
@@ -605,7 +783,12 @@ impl Store {
                     {
                         return Err("Use either a snapshot page or a revision cursor.".into());
                     }
-                    json!(self.deltas(board.id, board.semantic_revision, after)?)
+                    json!(self.deltas(
+                        board.id,
+                        board.semantic_revision,
+                        after,
+                        binding.history_after
+                    )?)
                 } else {
                     self.scene_page(&board, &input)?
                 }

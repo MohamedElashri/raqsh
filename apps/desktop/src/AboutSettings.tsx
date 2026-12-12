@@ -28,6 +28,7 @@ const actions = {
   downloaded: ["install_update", "Install update", "Installing update…"],
   installed: ["restart_updated", "Restart Raqsh", "Restarting Raqsh…"],
 } as const;
+type UpdateAction = (typeof actions)[keyof typeof actions][0] | "discard_update";
 const projectLinks = [
   { label: "Project website", url: aboutLinks.website },
   { label: "Source code", url: aboutLinks.source },
@@ -35,15 +36,16 @@ const projectLinks = [
   { label: "Report an issue", url: aboutLinks.issues },
 ];
 
-export function AboutSettings({ onClose, onBack, licenseStatus, licenseError, onLicenceInstalled }: {
+export function AboutSettings({ onClose, onBack, onRestart, licenseStatus, licenseError, onLicenceInstalled }: {
   onClose: () => void;
   onBack: () => void;
+  onRestart: () => Promise<void>;
   licenseStatus?: LicenseStatus;
   licenseError: string;
   onLicenceInstalled: (status: LicenseStatus) => void;
 }) {
   const [info, setInfo] = useState<UpdateInfo>();
-  const [busy, setBusy] = useState(false);
+  const [working, setWorking] = useState<UpdateAction>();
   const [error, setError] = useState("");
   const [linkError, setLinkError] = useState("");
   const [installingLicence, setInstallingLicence] = useState(false);
@@ -51,6 +53,9 @@ export function AboutSettings({ onClose, onBack, licenseStatus, licenseError, on
   const running = useRef(false);
   const licenceRunning = useRef(false);
   const licenceMessage = useRef<HTMLParagraphElement>(null);
+  const busy = working !== undefined;
+  const workingMessage = working === "discard_update" ? "Discarding download…"
+    : Object.values(actions).find(([command]) => command === working)?.[2];
 
   useEffect(() => {
     // Reading the in-process state never contacts GitHub.
@@ -94,22 +99,22 @@ export function AboutSettings({ onClose, onBack, licenseStatus, licenseError, on
     installed: `Version ${info?.version} is installed. Restart to use it.`,
   };
 
-  async function perform() {
-    if (!action || running.current) return;
+  async function perform(command: UpdateAction | undefined = action?.[0]) {
+    if (!command || running.current) return;
     running.current = true;
-    setBusy(true);
+    setWorking(command);
     setError("");
     try {
-      if (action[0] === "restart_updated") {
-        await invoke(action[0]);
+      if (command === "restart_updated") {
+        await onRestart();
         return;
       }
-      setInfo(await invoke<UpdateInfo>(action[0]));
+      setInfo(await invoke<UpdateInfo>(command));
     } catch (failure) {
       setError(String(failure));
     } finally {
       running.current = false;
-      setBusy(false);
+      setWorking(undefined);
     }
   }
 
@@ -179,9 +184,13 @@ export function AboutSettings({ onClose, onBack, licenseStatus, licenseError, on
     </section>}
     <section className="about-updates" aria-labelledby="about-updates-heading">
       <h3 id="about-updates-heading">Software updates</h3>
-      <p role="status">{busy && action ? action[2] : info ? messages[info.stage] : "Loading version…"}</p>
+      <p role="status">{workingMessage ?? (info ? messages[info.stage] : "Loading version…")}</p>
       {error && <p className="library-error" role="alert">{error}</p>}
       {action && <button type="button" className="primary" disabled={busy} onClick={() => void perform()}>{action[1]}</button>}
+      {info?.stage === "downloaded" && <button type="button" disabled={busy}
+        onClick={() => void perform("discard_update")}>Discard download</button>}
+      {info?.stage === "available" && <button type="button" disabled={busy}
+        onClick={() => void perform("check_update")}>Check again</button>}
     </section>
     <footer className="about-credits">
       <p>Copyright © 2026 <a href={aboutLinks.author} onClick={openLink}>Mohamed Elashri</a> · <a href={aboutLinks.privacy} onClick={openLink}>Privacy</a></p>

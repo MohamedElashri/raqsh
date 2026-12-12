@@ -18,6 +18,8 @@ export default function VerificationDialog({ scope, card, cards, boardTitle, rea
   onClose: () => void;
 }) {
   const [records, setRecords] = useState<CardVerification[]>();
+  const [archived, setArchived] = useState<{ count: number; token: string; cleared: boolean }>();
+  const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -33,8 +35,11 @@ export default function VerificationDialog({ scope, card, cards, boardTitle, rea
     invoke<CardVerification[]>("list_verification", { scope })
       .then((found) => { if (current) setRecords(found); })
       .catch((error) => { if (current) setError(message(error)); });
+    if (!card) void invoke<NonNullable<typeof archived>>("archived_verification", { scope })
+      .then((archive) => { if (current) setArchived(archive); })
+      .catch((error) => { if (current) setError(message(error)); });
     return () => { current = false; };
-  }, [scope, reload]);
+  }, [scope, reload, card]);
 
   async function perform(action: () => Promise<void>) {
     if (submitting.current) return;
@@ -102,6 +107,19 @@ export default function VerificationDialog({ scope, card, cards, boardTitle, rea
     <h2 tabIndex={-1} data-initial-focus>{dialogTitle}</h2>
     {card && <p dir="auto" className="verification-subtitle">{card.title}</p>}
     {error && <p role="alert">{error}</p>}
+    {!card && archived && archived.count > 0 && <div>
+      <p>{archived.count} {archived.count === 1 ? "check belongs" : "checks belong"} to deleted cards.</p>
+      {confirmClear ? <>
+        <p>Clearing these checks permanently removes their evidence from this board, including if you undo a card deletion.</p>
+        <button type="button" disabled={busy} onClick={() => void perform(async () => {
+          const result = await invoke<typeof archived>("archived_verification", { scope, expected: archived.token });
+          setArchived(result.cleared ? undefined : result);
+          setConfirmClear(false);
+          setNotice(result.cleared ? `Cleared ${result.count} deleted-card checks.` : "The archived checks changed. Review the current count before clearing them.");
+        })}>Permanently clear checks</button>
+        <button type="button" disabled={busy} onClick={() => setConfirmClear(false)}>Cancel</button>
+      </> : <button type="button" disabled={busy} onClick={() => setConfirmClear(true)}>Clear deleted-card checks…</button>}
+    </div>}
     {!records && (error
       ? <button type="button" onClick={() => { setError(""); setReload((attempt) => attempt + 1); }}>Retry</button>
       : <p role="status">Loading verification…</p>)}

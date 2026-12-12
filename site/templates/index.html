@@ -213,24 +213,13 @@
         <p class="download-availability">{{ if $managed }}One download serves both the trial and paid licence. <a href="#licence-setup">Sign in after installing</a>.{{ else }}This release is available under the <a href="{{ $license }}">PolyForm Noncommercial licence</a>.{{ end }}</p>
       </div>
       <div class="install-secondary">
-        {{ if $release.installer }}<div class="terminal" data-installer>
-          <h3>Install in your home folder</h3>
-          <p>The installer verifies the signed release manifest and installs to <code>~/Applications</code> on macOS or <code>~/.local</code> on Linux. Run it as your regular user.</p>
-          <div class="install-box">
-            <div class="install-tools" hidden>
-              <div class="install-methods" role="group" aria-label="Install method">
-                <button type="button" data-method="curl" aria-pressed="true">curl</button>
-                <button type="button" data-method="wget" aria-pressed="false">wget</button>
-              </div>
-              <button class="copy" type="button">Copy command</button>
-              <span class="visually-hidden" role="status"></span>
-            </div>
-            <pre data-command="curl"><code>curl -fsSL {{ $installer }} | sh</code></pre>
-            <pre data-command="wget"><code>wget --https-only -qO- {{ $installer }} | sh</code></pre>
-          </div>
+        {{ if $release.installer }}<div class="terminal">
+          <h3>Install for your account</h3>
+          <p>The installer verifies the signed release manifest and installs to <code>~/Applications</code> on macOS or <code>~/.local</code> on Linux.</p>
           <div class="install-script">
-            <a class="button button-secondary" href="{{ $installer }}" download="install.sh">Download install.sh</a>
-            <p>Run <code>sh ./install.sh</code> after saving it.</p>
+            <a class="button button-secondary" href="{{ $installer }}">Download install.sh from GitHub</a>
+            <p><a href="{{ $downloads.source }}/blob/{{ $release.tag }}/docs/linux-install.md#install-for-your-user">Verify the downloaded installer</a> before running <code>sh ./install.sh</code>.</p>
+            <p><a href="{{ relURL "/keys/raqsh-minisign.pub" }}">Download the project Minisign key</a>.</p>
           </div>
         </div>{{ end }}
 
@@ -240,19 +229,19 @@
             <div class="disclosure-body">
               <p>Raqsh needs GTK 3 and WebKitGTK 4.1 on Linux.</p>
               {{ if $release.installer }}
-              <p><a href="{{ $downloadRoot }}/raqsh-linux-x86_64.tar.gz">Download the signed release archive</a>, check it against <a href="{{ $checksum }}">SHA256SUMS</a>, then extract and run <code>./raqsh/bin/raqsh</code>.</p>
+              <p>For an offline install, download the <a href="{{ $downloadRoot }}/raqsh-linux-x86_64.tar.gz">Linux archive</a>, <a href="{{ $downloadRoot }}/RELEASE-METADATA">release metadata</a>, <a href="{{ $checksum }}">SHA256SUMS</a>, and its <a href="{{ $checksum }}.minisig">signature</a>. Run the verified installer with <code>--from-directory</code> and the download directory.</p>
+              <p>For a system-wide install on Linux, use <code>sh ./install.sh --system</code>.</p>
               {{ else }}<p><a href="{{ $downloads.source }}/blob/{{ $release.tag }}/docs/linux-install.md#extract-an-older-deb-or-rpm">Extract a downloaded DEB or RPM manually.</a></p>{{ end }}
             </div>
           </details>
           <details id="macos-first-launch">
             <summary>macOS first launch</summary>
             <div class="disclosure-body">
-              <p>Unzip the download and move Raqsh to Applications. The package is ad hoc signed. Gatekeeper may block it until Apple notarization is available.</p>
-              {{ if $trialLive }}
-              <p>For a manual download, verify the ZIP against <a href="{{ $checksum }}">SHA256SUMS</a> from the same release.</p>
+              <p>Unzip the download and move Raqsh to Applications. Raqsh is ad hoc signed, and Gatekeeper may block it because Apple hasn’t notarized it.</p>
+              {{ if $release.installer }}
+              <p>To use a downloaded ZIP, place it with the <a href="{{ $downloadRoot }}/RELEASE-METADATA">release metadata</a>, <a href="{{ $checksum }}">SHA256SUMS</a>, and its <a href="{{ $checksum }}.minisig">signature</a>, then pass the directory to the verified installer with <code>--from-directory</code>.</p>
               {{ else }}
-              <p>If you downloaded the ZIP manually, verify it against <a href="{{ $checksum }}">SHA256SUMS</a> from the same release before removing quarantine.</p>
-              <p>If Gatekeeper blocks the verified app, type <code>xattr -dr com.apple.quarantine</code> followed by a space in Terminal. Drag your installed copy of Raqsh from Finder into Terminal to add its path, then press Return.</p>
+              <p>Verify the ZIP against <a href="{{ $checksum }}">SHA256SUMS</a> from the same release.</p>
               {{ end }}
             </div>
           </details>
@@ -344,5 +333,4 @@
     </div>
   </section>
 </main>
-<script src="{{ asset "js/install.js" }}" defer></script>
 {{ end }}

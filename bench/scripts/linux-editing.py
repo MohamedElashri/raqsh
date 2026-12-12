@@ -270,8 +270,9 @@ def native_panels(web, root):
 def color_picker(web, root):
     ready(web)
     web.call("POST", "/window/rect", {"width": 520, "height": 410})
-    wait_until(lambda: web.evaluate('return !!document.querySelector(".excalidraw--mobile");'), "narrow editor")
+    wait_until(lambda: web.evaluate("return innerWidth <= 520;"), "narrow viewport")
     key(web, "r")
+    wait_until(lambda: web.evaluate('return !!document.querySelector(".excalidraw--mobile");'), "narrow editor")
     drag(web, (300, 142), (440, 202))
     key(web, "v")
     click_canvas(web, 430, 142)
@@ -308,6 +309,54 @@ def color_picker(web, root):
     assert web.evaluate("""return document.querySelector('[data-tool="rectangle"]').ariaPressed === "true";""")
 
 
+def image_file_lifecycle(web, root):
+    ready(web)
+    def camera():
+        return web.evaluate('return document.querySelector(".lean-cards").style.transform;')
+
+    initial_camera = camera()
+    key(web, "+")
+    zoomed_camera = wait_until(lambda: (current := camera()) != initial_camera and current, "zoomed image viewport")
+
+    def drop(color, size=48):
+        web.evaluate("""
+            const [color, size] = arguments;
+            const transfer = new DataTransfer();
+            transfer.items.add(new File([
+              `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}">
+               <rect width="${size}" height="${size}" fill="${color}"/></svg>`
+            ], "local.svg", {type: "image/svg+xml"}));
+            document.querySelector("canvas.interactive").dispatchEvent(new DragEvent("drop", {
+              dataTransfer: transfer, bubbles: true, clientX: 500, clientY: 400, cancelable: true
+            }));
+        """, color, size)
+
+    def expect_files(count):
+        return checkpoint(root, lambda scene: len(scene["files"]) == count)
+
+    for color in ("red", "green", "blue"):
+        drop(color)
+        inserted = expect_files(1)
+        web.evaluate('window.lastCanvas = document.querySelector("canvas.interactive"); document.querySelector(".excalidraw").focus();')
+        key(web, DELETE)
+        expect_files(0)
+        assert web.evaluate('return !window.lastCanvas.isConnected && document.querySelector("canvas.interactive") !== window.lastCanvas;')
+        assert camera() == zoomed_camera
+        web.click('[data-history="undo"]')
+        assert expect_files(1)["files"] == inserted["files"]
+        web.click('[data-history="redo"]')
+        expect_files(0)
+
+    drop("red", 3500)
+    expect_files(1)
+    drop("green", 3500)
+    expect_files(2)
+    drop("blue", 3500)
+    wait_until(lambda: web.evaluate('return document.body.innerText.includes("exceed the drawing\'s pixel limit");'),
+               "aggregate image budget rejection")
+    expect_files(2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -340,6 +389,9 @@ def main():
     with isolated_library() as root, webdriver() as (launch, _):
         with launch(args.binary, ("--fixture=empty",)) as web:
             color_picker(web, root)
+    with isolated_library() as root, webdriver() as (launch, _):
+        with launch(args.binary, ("--fixture=empty",)) as web:
+            image_file_lifecycle(web, root)
     print("Native editing and persistence passed.")
 
 

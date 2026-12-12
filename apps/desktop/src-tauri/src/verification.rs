@@ -17,6 +17,17 @@ pub async fn list_verification(
 }
 
 #[tauri::command]
+pub async fn archived_verification(
+    state: State<'_, Desktop>,
+    scope: Scope,
+    expected: Option<String>,
+) -> Reply<board_store::ArchivedVerification> {
+    state
+        .call(move |store| store.archived_verification(scope, expected.as_deref()))
+        .await
+}
+
+#[tauri::command]
 pub async fn save_verification(
     state: State<'_, Desktop>,
     scope: Scope,

@@ -14,6 +14,7 @@ import { brand } from "./generated/brand";
 import { edition } from "./generated/edition";
 import icon from "./generated/icon.svg";
 import type { BoardInfo, OpenBoard, Page, Project } from "./model";
+import type { CloseIntent } from "./lean/LeanEditor";
 import "./generated/brand.css";
 import "./style.css";
 import "./preferences.css";
@@ -28,7 +29,6 @@ const Editor = import.meta.env.VITE_TAURI_SHELL === "1" ? null : lazy(async () =
   await document.fonts.load("17px Excalifont").catch(() => {});
   return editor;
 });
-type CloseEditor = (windowClose: boolean) => void;
 const emptyPage = { items: [], nextOffset: null };
 type Overlay = "settings" | "about" | "welcome" | "tour" | "task" | "templates";
 
@@ -52,7 +52,7 @@ function Workspace() {
   const projectFolder = useRef<HTMLButtonElement>(null);
   const projectHeading = useRef<HTMLHeadingElement>(null);
   const pending = useRef(false);
-  const close = useRef<CloseEditor>();
+  const close = useRef<(intent: CloseIntent) => void>();
   const active = useRef(false);
   const importInput = useRef<HTMLInputElement>(null);
   const boardFocus = useRef<string>();
@@ -166,10 +166,19 @@ function Workspace() {
     setOpened({ board, fitOnOpen });
   }
 
+  async function enterBoard(owner: Project, board: BoardInfo, fitOnOpen = false) {
+    try {
+      showBoard(await invoke<OpenBoard>("open_board", { project: owner.id, board: board.id }), fitOnOpen);
+    } catch (error) {
+      await loadBoards(owner);
+      throw error;
+    }
+  }
+
   useEffect(() => {
     const subscription = listen("desktop-close-requested", () => {
       const finish = () => {
-        if (close.current) close.current(true);
+        if (close.current) close.current("window");
         else if (!pending.current && !active.current) void invoke("finish_close").catch((error) => setError(String(error)));
       };
       if (preferences.work.current) void preferences.work.current.then(finish);
@@ -221,13 +230,24 @@ function Workspace() {
     }
   }, [opened, busy]);
 
-  function closeBoard() {
+  function closeBoard(closeError?: string) {
     active.current = false;
     setOpened(undefined);
     void run(async () => {
       if (project) await loadBoards(project);
       else await loadProjects();
     });
+    if (closeError) setError(closeError);
+  }
+
+  async function restart() {
+    await preferences.work.current;
+    if (close.current) {
+      setOverlay(undefined);
+      close.current("restart");
+    } else {
+      await invoke("restart_updated");
+    }
   }
 
   function chooseProject(relocate: boolean) {
@@ -264,7 +284,7 @@ function Workspace() {
       } else {
         const board = await invoke<BoardInfo>("create_board", { project: project.id, title });
         form.reset();
-        showBoard(await invoke<OpenBoard>("open_board", { project: project.id, board: board.id }));
+        await enterBoard(project, board);
       }
     });
   }
@@ -274,12 +294,7 @@ function Workspace() {
     void run(async () => {
       const board = await invoke<BoardInfo>("import_board", { project: project.id, input });
       setOverlay(undefined);
-      try {
-        showBoard(await invoke<OpenBoard>("open_board", { project: project.id, board: board.id }), true);
-      } catch (error) {
-        await loadBoards(project);
-        throw error;
-      }
+      await enterBoard(project, board, true);
     });
   }
 
@@ -288,19 +303,14 @@ function Workspace() {
     void run(async () => {
       const board = await invoke<BoardInfo>("new_board_from_template", { project: project.id, id, title });
       setOverlay(undefined);
-      try {
-        showBoard(await invoke<OpenBoard>("open_board", { project: project.id, board: board.id }), true);
-      } catch (error) {
-        await loadBoards(project);
-        throw error;
-      }
+      await enterBoard(project, board, true);
     });
   }
 
   const dialog = overlay === "settings" ? <Settings preferences={preferences} onClose={() => setOverlay(undefined)}
     onTour={() => setOverlay("tour")} onAbout={() => setOverlay("about")} />
     : overlay === "about" ? <AboutSettings onClose={() => setOverlay(undefined)} onBack={() => setOverlay("settings")}
-      licenseStatus={licenseStatus} licenseError={licenseError} onLicenceInstalled={licenceInstalled} />
+      onRestart={restart} licenseStatus={licenseStatus} licenseError={licenseError} onLicenceInstalled={licenceInstalled} />
     : overlay === "task" && project ? <TaskBoardDialog projectTitle={project.title} busy={busy} error={error}
       onCreate={createTaskBoard} onClose={() => { setError(""); setOverlay(undefined); }} />
     : overlay === "templates" && project ? <BoardTemplateLibrary projectTitle={project.title} creating={busy} error={error}
@@ -310,7 +320,8 @@ function Workspace() {
   if (opened && Editor) return (
     <main className="board-workspace">
       <Suspense fallback={<p role="status" className="board-loading">Opening board…</p>}>
-        <Editor opened={opened.board} fitOnOpen={opened.fitOnOpen} registerClose={close} onClose={closeBoard} dark={preferences.dark}
+        <Editor key={opened.board.scope.instance} opened={opened.board} fitOnOpen={opened.fitOnOpen} registerClose={close}
+          onClose={closeBoard} onReopen={showBoard} dark={preferences.dark}
           readOnly={readOnly} onSettings={openSettings} onLicence={openAbout} />
       </Suspense>
       {dialog}
@@ -387,13 +398,13 @@ function Workspace() {
                 if (file.size > 8 * 1024 * 1024) throw new Error("Board file exceeds the 8 MiB limit.");
                 const input = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
                 const imported = await invoke<BoardInfo>("import_board", { project: project.id, input });
-                showBoard(await invoke<OpenBoard>("open_board", { project: project.id, board: imported.id }));
+                await enterBoard(project, imported);
               });
             }} />
           </div>}
           <ul className="library-list">{boards.items.map((board) => <li className="board-row" key={board.id}>
             <button className="board-link" data-board-id={board.id} disabled={busy} dir="auto" onClick={() => void run(async () => {
-              showBoard(await invoke<OpenBoard>("open_board", { project: project.id, board: board.id }));
+              await enterBoard(project, board);
             })}><Icon name="board" />{board.title}</button>
             <button className="ui-button row-action" disabled={busy || readOnly} onClick={() => setAction({ kind: "rename", board })}>Rename</button>
             <button className="ui-button row-action" disabled={busy || readOnly} onClick={() => setAction({ kind: "delete", board })}>Delete</button>

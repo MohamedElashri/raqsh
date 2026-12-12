@@ -1,0 +1,9 @@
+{
+  "mimeTypes": ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"],
+  "maxFileBytes": 4194304,
+  "maxDimension": 8192,
+  "maxPixels": 16777216,
+  "maxScenePixels": 33554432,
+  "maxSceneFiles": 512,
+  "maxSceneDataUrlBytes": 8388608
+}

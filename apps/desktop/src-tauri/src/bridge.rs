@@ -104,6 +104,7 @@ async fn exchange(app: AppHandle, mut stream: UnixStream) -> io::Result<()> {
                         }
                         Some(BoardUpdate::Bindings) => {
                             let _ = events.emit_to("main", "board-bindings-changed", ());
+                            crate::commands::schedule_pairing_cleanup(events.clone());
                         }
                         None => {}
                     }

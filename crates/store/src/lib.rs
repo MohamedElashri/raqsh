@@ -2,10 +2,17 @@ use board_domain::{
     Board, Change, Document, Drawing, Edge, FORMAT, Graph, Id, MAX_DOCUMENT_BYTES, Node, Operation,
     Project, Receipt, SCHEMA_VERSION, title, verification::VERIFICATION_DOCUMENT_VERSION,
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use hmac::{Hmac, KeyInit, Mac};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rustix::fs::{self as unix_fs, Mode, OFlags};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
+    ffi::OsStr,
     fs,
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -14,10 +21,12 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub mod bridge;
 pub mod templates;
 mod verification;
+pub use verification::ArchivedVerification;
 
-pub const DB_VERSION: u32 = 2;
+pub const DB_VERSION: u32 = 4;
 const LOCAL_ACTOR: &str = "desktop";
 const PAGE_SIZE: usize = 100;
+const MAX_PREFERENCES_BYTES: u64 = 16 * 1024;
 // Reserve room for the portable envelope, title, and JSON separators.
 const PORTABLE_OVERHEAD: usize = 8192;
 const BOARD_COLUMNS: &str = "id, project_id, title, schema_version, semantic_revision, drawing_revision, created_at, updated_at";
@@ -38,6 +47,8 @@ pub struct OpenBoard {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub drawing: Drawing,
+    pub drawing_generation: u64,
+    pub drawing_repaired: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,8 +83,23 @@ struct Commit {
     sqlite_commit_micros: u64,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DrawingEdit {
+    pub expected: u64,
+    pub drawing: Drawing,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopEdit {
+    pub drawing: Option<DrawingEdit>,
+    pub undo_proof: Option<[u8; 32]>,
+}
+
 enum MutationInput {
     Operation(Operation),
+    Desktop(Operation, DesktopEdit),
     Status {
         task: Id,
         status: board_domain::Status,
@@ -90,10 +116,68 @@ struct Mutation {
     input: MutationInput,
 }
 
+fn expand_removals(graph: &Graph, changes: &mut Vec<Change>) {
+    let removed: HashSet<_> = changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::RemoveNode { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    if removed.is_empty() {
+        return;
+    }
+    let mut nodes = removed.clone();
+    let mut edges = HashSet::new();
+    for change in changes.iter_mut() {
+        match change {
+            Change::SetNode { node } => {
+                nodes.insert(node.id);
+                if node.parent.is_some_and(|parent| removed.contains(&parent)) {
+                    node.parent = None;
+                }
+            }
+            Change::SetEdge { edge } => {
+                edges.insert(edge.id);
+            }
+            Change::RemoveEdge { id } => {
+                edges.insert(*id);
+            }
+            Change::RemoveNode { .. } => {}
+        }
+    }
+    changes.extend(
+        graph
+            .edges
+            .values()
+            .filter(|edge| {
+                !edges.contains(&edge.id)
+                    && (removed.contains(&edge.from) || removed.contains(&edge.to))
+            })
+            .map(|edge| Change::RemoveEdge { id: edge.id }),
+    );
+    changes.extend(
+        graph
+            .nodes
+            .values()
+            .filter(|node| {
+                !nodes.contains(&node.id)
+                    && node.parent.is_some_and(|parent| removed.contains(&parent))
+            })
+            .cloned()
+            .map(|mut node| {
+                node.parent = None;
+                Change::SetNode { node }
+            }),
+    );
+}
+
 pub struct Store {
     db: Connection,
     active: Option<Active>,
+    library: fs::File,
     _owner: fs::File,
+    undo_key: [u8; 32],
 }
 
 fn now() -> u64 {
@@ -101,6 +185,14 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn next_history_index(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "UPDATE history_clock SET value=value+1 WHERE id=1 RETURNING value",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn id(row: &Row<'_>, index: usize) -> rusqlite::Result<Id> {
@@ -164,15 +256,60 @@ fn entry_bytes<T: Serialize>(entry: &T) -> Result<usize> {
 }
 
 fn ensure_directory(path: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
     Ok(())
+}
+
+fn open_library(path: &Path) -> Result<(fs::File, PathBuf)> {
+    ensure_directory(path)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = fs::File::from(unix_fs::open(path, flags, Mode::empty())?);
+    let metadata = directory.metadata()?;
+    if metadata.uid() != board_ipc::uid() || metadata.mode() & 0o022 != 0 {
+        return Err(
+            "The board library must be owned by this user and protected from other writers.".into(),
+        );
+    }
+    if metadata.mode() & 0o7777 != 0o700 {
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    // Resolve platform aliases in the path (for example, Darwin's /var).
+    let canonical = path.canonicalize()?;
+    let resolved = canonical.symlink_metadata()?;
+    if (resolved.dev(), resolved.ino()) != (metadata.dev(), metadata.ino()) {
+        return Err("The board library changed while it was being opened.".into());
+    }
+    Ok((directory, canonical))
+}
+
+fn open_library_file(
+    directory: &fs::File,
+    name: &OsStr,
+    access: OFlags,
+) -> rustix::io::Result<fs::File> {
+    let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(fs::File::from(unix_fs::openat(
+        directory,
+        name,
+        flags,
+        Mode::RUSR | Mode::WUSR,
+    )?))
+}
+
+fn private_file(file: fs::File) -> Result<fs::File> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != board_ipc::uid() || metadata.nlink() != 1 {
+        return Err(
+            "Board storage requires regular files owned by this user with a single link.".into(),
+        );
+    }
+    if metadata.mode() & 0o7777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn canonical_root(path: &Path) -> Result<String> {
@@ -188,43 +325,149 @@ fn canonical_root(path: &Path) -> Result<String> {
         .to_owned())
 }
 
+fn backup_for_migration(
+    db: &Connection,
+    directory: &fs::File,
+    library: &Path,
+    filename: &OsStr,
+    version: u32,
+) -> Result<()> {
+    let backup = Path::new(filename).with_extension(format!("pre-v{version}.sqlite3"));
+    let temp = format!(".migration-{}.tmp", Id::new_v4());
+    let file = open_library_file(
+        directory,
+        OsStr::new(&temp),
+        OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
+    )?;
+    let result = (|| -> Result<()> {
+        let destination = library.join(&temp);
+        db.execute(
+            "VACUUM INTO ?1",
+            [destination
+                .to_str()
+                .ok_or("The backup path must be valid UTF-8.")?],
+        )?;
+        file.sync_all()?;
+        unix_fs::renameat(directory, &temp, directory, &backup)?;
+        unix_fs::fsync(directory)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unix_fs::unlinkat(directory, &temp, unix_fs::AtFlags::empty());
+    }
+    result
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        ensure_directory(path.parent().ok_or("Database needs a parent directory.")?)?;
-        let owner = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.with_extension("lock"))?;
+        let filename = path.file_name().ok_or("Database needs a filename.")?;
+        let (directory, library) =
+            open_library(path.parent().ok_or("Database needs a parent directory.")?)?;
+        let lock = Path::new(filename).with_extension("lock");
+        let open = |name| {
+            private_file(open_library_file(
+                &directory,
+                name,
+                OFlags::RDWR | OFlags::CREATE,
+            )?)
+        };
+        let owner = open(lock.as_os_str())?;
         owner
             .try_lock()
             .map_err(|error| format!("Another window may own this board library. {error}"))?;
-        let mut db = Connection::open(path)?;
+        // Establish permissions before SQLite writes, and close this descriptor
+        // before SQLite starts managing its own file locks.
+        drop(open(filename)?);
+        let mut db = Connection::open_with_flags(
+            library.join(filename),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         db.busy_timeout(Duration::from_millis(1500))?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > DB_VERSION {
+            return Err("This board database requires a newer app version.".into());
+        }
+        if version > 0 && version < DB_VERSION {
+            backup_for_migration(&db, &directory, &library, filename, DB_VERSION)?;
+        }
         db.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = DELETE; PRAGMA synchronous = EXTRA;",
         )?;
         let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version: u32 = migration.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > DB_VERSION {
-            return Err("This board database requires a newer app version.".into());
-        }
         if version == 0 {
             migration.execute_batch(include_str!("schema.sql"))?;
         }
         if version < 2 {
             migration.execute_batch(include_str!("bridge.sql"))?;
+        }
+        if version < 3 {
+            migration.execute_batch(verification::SCHEMA)?;
+            migration.execute_batch(include_str!("templates.sql"))?;
+            migration.execute_batch(include_str!("history.sql"))?;
+            bridge::prune_migrated_history(&migration)?;
+        }
+        if version < 4 {
+            migration.execute_batch(include_str!("feedback-retention.sql"))?;
+            bridge::prune_migrated_feedback(&migration)?;
             migration.pragma_update(None, "user_version", DB_VERSION)?;
         }
-        migration.execute_batch(verification::SCHEMA)?;
-        migration.execute_batch(include_str!("templates.sql"))?;
         migration.commit()?;
         Ok(Self {
             db,
             active: None,
+            library: directory,
             _owner: owner,
+            undo_key: board_ipc::Credential::new()?.secret,
         })
+    }
+
+    fn existing_preferences(&self) -> Result<Option<fs::File>> {
+        match open_library_file(
+            &self.library,
+            OsStr::new("preferences.json"),
+            OFlags::RDONLY,
+        ) {
+            Ok(file) => Ok(Some(private_file(file)?)),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn read_preferences(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if let Some(file) = self.existing_preferences()? {
+            file.take(MAX_PREFERENCES_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_PREFERENCES_BYTES {
+                bytes.clear();
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub fn write_preferences(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() as u64 > MAX_PREFERENCES_BYTES {
+            return Err("Preferences exceed the size limit.".into());
+        }
+        self.existing_preferences()?;
+        let temp = format!(".preferences-{}.tmp", Id::new_v4());
+        let mut file = open_library_file(
+            &self.library,
+            OsStr::new(&temp),
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY,
+        )?;
+        let result = (|| -> Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            unix_fs::renameat(&self.library, &temp, &self.library, "preferences.json")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = unix_fs::unlinkat(&self.library, &temp, unix_fs::AtFlags::empty());
+        }
+        result
     }
 
     pub fn projects(&self, offset: u32) -> Result<Page<Project>> {
@@ -382,27 +625,30 @@ impl Store {
         Ok((values, bytes))
     }
 
-    fn read_drawing(&self, board: Id) -> Result<(Drawing, usize)> {
+    fn read_drawing(&self, board: Id) -> Result<(Drawing, usize, bool)> {
         let text: Option<String> = self.db.query_row(
             "SELECT drawing FROM boards WHERE id=?1",
             [board.to_string()],
             |row| row.get(0),
         )?;
-        let (drawing, bytes): (Drawing, usize) = match text {
+        let (mut drawing, bytes): (Drawing, usize) = match text {
             Some(text) => (serde_json::from_str(&text)?, text.len()),
             None => (Drawing::default(), 0),
         };
-        drawing.validate()?;
-        Ok((drawing, bytes))
+        let repaired = drawing.restore_saved()?;
+        Ok((drawing, bytes, repaired))
     }
 
     pub fn open_board(&mut self, project: Id, board: Id) -> Result<OpenBoard> {
-        if self.active.is_some() {
+        if let Some(active) = &self.active {
+            if active.scope.project_id == project && active.scope.board_id == board {
+                return self.board_snapshot(active.scope);
+            }
             return Err("Close the current board before opening another.".into());
         }
         self.project_available(project)?;
         let (metadata, graph, semantic_bytes) = self.load_semantic(project, board)?;
-        let (drawing, drawing_bytes) = self.read_drawing(board)?;
+        let (drawing, drawing_bytes, drawing_repaired) = self.read_drawing(board)?;
         let scope = Scope {
             project_id: project,
             board_id: board,
@@ -414,6 +660,8 @@ impl Store {
             nodes: graph.nodes.values().cloned().collect(),
             edges: graph.edges.values().cloned().collect(),
             drawing,
+            drawing_generation: 0,
+            drawing_repaired,
         };
         self.active = Some(Active {
             scope,
@@ -424,6 +672,20 @@ impl Store {
             drawing_bytes,
         });
         Ok(opened)
+    }
+
+    pub fn board_snapshot(&self, scope: Scope) -> Result<OpenBoard> {
+        let active = self.scoped(scope)?;
+        let (drawing, _, drawing_repaired) = self.read_drawing(scope.board_id)?;
+        Ok(OpenBoard {
+            scope,
+            board: active.board.clone(),
+            nodes: active.graph.nodes.values().cloned().collect(),
+            edges: active.graph.edges.values().cloned().collect(),
+            drawing,
+            drawing_generation: active.drawing_generation,
+            drawing_repaired,
+        })
     }
 
     fn board_info(&self, project: Id, board: Id) -> Result<Board> {
@@ -468,9 +730,25 @@ impl Store {
     }
 
     pub fn close_board(&mut self, scope: Scope) -> Result<()> {
+        if self.active.is_none() {
+            return Ok(());
+        }
         self.scoped(scope)?;
         self.active = None;
         Ok(())
+    }
+
+    pub fn require_closed_board(&self) -> Result<()> {
+        if self.active.is_some() {
+            return Err("Save and close the open board before restarting.".into());
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<u32> {
+        Ok(self
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))?)
     }
 
     fn upsert_node(db: &Connection, board: &str, node: &Node) -> Result<()> {
@@ -500,6 +778,46 @@ impl Store {
             input: MutationInput::Operation(operation),
         })
         .map(|commit| (commit.receipt, commit.sqlite_commit_micros))
+    }
+
+    pub fn apply_desktop(
+        &mut self,
+        scope: Scope,
+        operation: Operation,
+        edit: DesktopEdit,
+    ) -> Result<(Receipt, u64, [u8; 32])> {
+        self.scoped(scope)?;
+        let encoded = serde_json::to_vec(&(&operation, &edit))?;
+        if encoded.len() > MAX_DOCUMENT_BYTES * 2 {
+            return Err("The edit exceeds the board size limit.".into());
+        }
+        use std::fmt::Write as _;
+        let mut request = String::from("sha256:");
+        for byte in Sha256::digest(encoded) {
+            write!(request, "{byte:02x}")?;
+        }
+        let commit = self.apply_as(Mutation {
+            project: scope.project_id,
+            board: scope.board_id,
+            actor: None,
+            id: operation.id,
+            request,
+            input: MutationInput::Desktop(operation, edit),
+        })?;
+        let proof = self
+            .undo_mac(scope, &commit.receipt.inverse)?
+            .finalize()
+            .into_bytes()
+            .into();
+        Ok((commit.receipt, commit.sqlite_commit_micros, proof))
+    }
+
+    fn undo_mac(&self, scope: Scope, inverse: &[Change]) -> Result<Hmac<Sha256>> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.undo_key).expect("fixed HMAC key");
+        mac.update(b"raqsh-desktop-undo-v1");
+        mac.update(scope.instance.as_bytes());
+        mac.update(&serde_json::to_vec(inverse)?);
+        Ok(mac)
     }
 
     fn apply_as(&mut self, mutation: Mutation) -> Result<Commit> {
@@ -539,6 +857,9 @@ impl Store {
                 sqlite_commit_micros: 0,
             });
         }
+        if actor.is_some() {
+            Self::check_agent_storage(&self.db)?;
+        }
         let staged;
         let active = match self
             .active
@@ -569,8 +890,45 @@ impl Store {
             }
         };
         let explicitly_reported = matches!(input, MutationInput::Status { .. });
+        let mut desktop = false;
+        let mut restored = false;
+        let mut drawing = None;
         let mut operation = match input {
             MutationInput::Operation(operation) => operation,
+            MutationInput::Desktop(mut operation, edit) => {
+                if operation.expected_revision != active.board.semantic_revision {
+                    return Err(board_domain::Error::Conflict {
+                        current: active.board.semantic_revision,
+                    }
+                    .into());
+                }
+                desktop = true;
+                if let Some(proof) = edit.undo_proof {
+                    self.undo_mac(active.scope, &operation.changes)?
+                        .verify_slice(&proof)
+                        .map_err(
+                            |_| "The undo does not match the saved edit for this board session.",
+                        )?;
+                    restored = true;
+                } else {
+                    if operation.changes.len() > board_domain::MAX_CHANGES {
+                        return Err("Invalid operation batch size.".into());
+                    }
+                    expand_removals(&active.graph, &mut operation.changes);
+                }
+                if let Some(edit) = edit.drawing {
+                    if edit.expected != active.board.drawing_revision {
+                        return Err("The drawing changed. Reopen the board to refresh it.".into());
+                    }
+                    edit.drawing.validate()?;
+                    let next = edit
+                        .expected
+                        .checked_add(1)
+                        .ok_or("Drawing revision overflow.")?;
+                    drawing = Some((next, bounded_json(&edit.drawing)?));
+                }
+                operation
+            }
             MutationInput::Status {
                 task,
                 status,
@@ -597,7 +955,7 @@ impl Store {
                 }
             }
         };
-        for change in &mut operation.changes {
+        for change in operation.changes.iter_mut().filter(|_| !restored) {
             if let Change::SetNode { node } = change {
                 node.status_source = match active.graph.nodes.get(&node.id) {
                     Some(prior) if prior.status == node.status && !explicitly_reported => {
@@ -610,7 +968,11 @@ impl Store {
         let scope = (!active.scope.instance.is_nil()).then_some(active.scope);
         let started = Instant::now();
         let current = active.board.semantic_revision;
-        let (graph, changes, inverse) = active.graph.reduce(current, &operation)?;
+        let (graph, changes, inverse) = if desktop {
+            active.graph.reduce_desktop(current, &operation)?
+        } else {
+            active.graph.reduce(current, &operation)?
+        };
         let mut semantic_bytes = active.semantic_bytes;
         for change in &inverse {
             semantic_bytes -= match change {
@@ -626,8 +988,12 @@ impl Store {
                 _ => 0,
             };
         }
-        check_budget(semantic_bytes, active.drawing_bytes)?;
+        let drawing_bytes = drawing
+            .as_ref()
+            .map_or(active.drawing_bytes, |(_, text)| text.len());
+        check_budget(semantic_bytes, drawing_bytes)?;
         let receipt = Receipt {
+            drawing_revision: drawing.as_ref().map(|(revision, _)| *revision),
             revision: current + 1,
             changes,
             inverse,
@@ -635,6 +1001,8 @@ impl Store {
             reducer_micros: started.elapsed().as_micros() as u64,
             actor: actor_name.clone(),
         };
+        let response = serde_json::to_string(&receipt)?;
+        let payload_bytes = i64::try_from(request.len() + response.len())?;
         let tx = self.db.transaction()?;
         for change in &receipt.changes {
             match change {
@@ -662,17 +1030,31 @@ impl Store {
                 board_id
             ],
         )?;
+        if let Some((revision, text)) = &drawing {
+            tx.execute(
+                "UPDATE boards SET drawing=?1, drawing_revision=?2 WHERE id=?3",
+                params![text, i64::try_from(*revision)?, board_id],
+            )?;
+        }
+        let commit_index = next_history_index(&tx)?;
         tx.execute(
-            "INSERT INTO receipts (id,board_id,actor,request,response,revision) VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO receipts (id,board_id,actor,request,response,revision,commit_index,payload_bytes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 operation_id,
                 board_id,
                 actor_name,
                 request,
-                serde_json::to_string(&receipt)?,
-                i64::try_from(receipt.revision)?
+                response,
+                i64::try_from(receipt.revision)?,
+                commit_index,
+                payload_bytes,
             ],
         )?;
+        bridge::prune_receipts(&tx, &board_id)?;
+        if actor.is_some() {
+            Self::check_agent_storage(&tx)?;
+        }
         let commit_started = Instant::now();
         tx.commit()?;
         let sqlite_commit_micros = commit_started.elapsed().as_micros() as u64;
@@ -685,6 +1067,10 @@ impl Store {
             active.semantic_bytes = semantic_bytes;
             active.board.semantic_revision = receipt.revision;
             active.board.updated_at = receipt.committed_at;
+            if let Some(revision) = receipt.drawing_revision {
+                active.board.drawing_revision = revision;
+                active.drawing_bytes = drawing_bytes;
+            }
         }
         Ok(Commit {
             scope,
@@ -812,7 +1198,7 @@ mod tests {
     use super::*;
     use board_domain::{ExcalidrawScene, Label, NodeKind, Priority, Status};
     use serde_json::{Value, json};
-    use std::path::PathBuf;
+    use std::{os::unix::fs::symlink, path::PathBuf};
 
     struct Folder(PathBuf);
     impl Folder {
@@ -866,6 +1252,136 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn newer_library_keeps_its_journal_mode_and_contents() {
+        let folder = Folder::new();
+        let path = folder.database();
+        drop(Store::open(&path).unwrap());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE future_data (value TEXT); INSERT INTO future_data VALUES ('preserve me');").unwrap();
+        db.pragma_update(None, "user_version", DB_VERSION + 1)
+            .unwrap();
+        drop(db);
+        let bytes = fs::read(&path).unwrap();
+
+        let error = Store::open(&path).err().unwrap();
+        assert!(error.to_string().contains("requires a newer app version"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let db = Connection::open(&path).unwrap();
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn keeps_new_and_existing_library_files_private() {
+        let folder = Folder::new();
+        let database = folder.database();
+        let mut store = Store::open(&database).unwrap();
+        let project = store.add_project(&folder.0).unwrap();
+        let board = store.create_board(project.id, "Existing board").unwrap();
+        drop(store);
+
+        let paths = [
+            (database.parent().unwrap().to_path_buf(), 0o700, 0o755),
+            (database.clone(), 0o600, 0o644),
+            (database.with_extension("lock"), 0o600, 0o644),
+        ];
+        for (path, private, legacy) in &paths {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, *private);
+            fs::set_permissions(path, fs::Permissions::from_mode(*legacy)).unwrap();
+        }
+
+        let alias = folder.0.join("ancestor-alias");
+        symlink(&folder.0, &alias).unwrap();
+        let mut reopened = Store::open(&alias.join("library/boards.sqlite3")).unwrap();
+        assert_eq!(
+            reopened
+                .open_board(project.id, board.id)
+                .unwrap()
+                .board
+                .title,
+            "Existing board"
+        );
+        for (path, private, _) in &paths {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, *private);
+        }
+    }
+
+    #[test]
+    fn preferences_use_the_open_library_and_reject_linked_entries() {
+        let folder = Folder::new();
+        let database = folder.database();
+        let store = Store::open(&database).unwrap();
+        let library = database.parent().unwrap();
+        let file = library.join("preferences.json");
+        let unrelated = folder.0.join("other-settings");
+        fs::write(&unrelated, b"other").unwrap();
+        symlink(&unrelated, &file).unwrap();
+        assert!(store.read_preferences().is_err());
+        assert!(store.write_preferences(b"{} ").is_err());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"other");
+        fs::remove_file(&file).unwrap();
+        let renamed = folder.0.join("verified-library");
+        fs::rename(library, &renamed).unwrap();
+        ensure_directory(library).unwrap();
+        store.write_preferences(b"{}").unwrap();
+        assert_eq!(store.read_preferences().unwrap(), b"{}");
+        assert_eq!(
+            fs::metadata(renamed.join("preferences.json"))
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn rejects_symlinked_and_shared_writable_libraries() {
+        let folder = Folder::new();
+        let database = folder.database();
+        let library = database.parent().unwrap();
+        let target = folder.0.join("other-library");
+        ensure_directory(&target).unwrap();
+        symlink(&target, library).unwrap();
+        assert!(Store::open(&database).is_err());
+        assert!(target.read_dir().unwrap().next().is_none());
+        fs::remove_file(library).unwrap();
+
+        ensure_directory(library).unwrap();
+        fs::set_permissions(library, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(Store::open(&database).is_err());
+        assert!(library.read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn rejects_linked_and_nonregular_database_and_lock_files() {
+        let folder = Folder::new();
+        let database = folder.database();
+        ensure_directory(database.parent().unwrap()).unwrap();
+        let target = folder.0.join("other-file");
+        fs::write(&target, b"unrelated").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        for path in [database.with_extension("lock"), database.clone()] {
+            symlink(&target, &path).unwrap();
+            assert!(Store::open(&database).is_err());
+            fs::remove_file(&path).unwrap();
+
+            fs::hard_link(&target, &path).unwrap();
+            assert!(Store::open(&database).is_err());
+            fs::remove_file(&path).unwrap();
+
+            fs::create_dir(&path).unwrap();
+            assert!(Store::open(&database).is_err());
+            fs::remove_dir(&path).unwrap();
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
     }
 
     #[test]
@@ -1002,6 +1518,13 @@ mod tests {
             )
             .unwrap();
         assert!(store.board_verification(reopened.scope).unwrap().is_empty());
+        assert_eq!(
+            store
+                .archived_verification(reopened.scope, None)
+                .unwrap()
+                .count,
+            1
+        );
         store
             .apply(
                 reopened.scope,
@@ -1021,6 +1544,46 @@ mod tests {
             .unwrap();
         store
             .remove_verification(reopened.scope, card, check_id)
+            .unwrap();
+        assert!(store.board_verification(reopened.scope).unwrap().is_empty());
+        let empty_archive = store.archived_verification(reopened.scope, None).unwrap();
+        assert_eq!(empty_archive.count, 0);
+        store
+            .record_verification(reopened.scope, card, check_id, recorded.check.clone())
+            .unwrap();
+        let deleted_again = Operation {
+            id: Id::new_v4(),
+            expected_revision: 3,
+            changes: vec![Change::RemoveNode { id: card }],
+        };
+        let receipt = store.apply(reopened.scope, deleted_again).unwrap();
+        let changed_archive = store
+            .archived_verification(reopened.scope, Some(&empty_archive.token))
+            .unwrap();
+        assert!(!changed_archive.cleared);
+        assert_eq!(changed_archive.count, 1);
+        assert_eq!(
+            store
+                .archived_verification(reopened.scope, None)
+                .unwrap()
+                .count,
+            1
+        );
+        assert!(
+            store
+                .archived_verification(reopened.scope, Some(&changed_archive.token))
+                .unwrap()
+                .cleared
+        );
+        store
+            .apply(
+                reopened.scope,
+                Operation {
+                    id: Id::new_v4(),
+                    expected_revision: 4,
+                    changes: receipt.inverse,
+                },
+            )
             .unwrap();
         assert!(store.board_verification(reopened.scope).unwrap().is_empty());
         store.close_board(reopened.scope).unwrap();
@@ -1066,7 +1629,7 @@ mod tests {
         let project = store.add_project(&folder.0).unwrap();
         let board = store.create_board(project.id, "Plan").unwrap();
         let scope = store.open_board(project.id, board.id).unwrap().scope;
-        assert!(store.open_board(project.id, board.id).is_err());
+        assert_eq!(store.open_board(project.id, board.id).unwrap().scope, scope);
         assert!(store.delete_board(project.id, board.id).is_err());
         let op = operation();
         let saved = store.apply(scope, op.clone()).unwrap();
@@ -1098,6 +1661,13 @@ mod tests {
         let scene = drawing("Committed");
         assert_eq!(store.save_drawing(scope, 0, 4, scene.clone()).unwrap(), 1);
         assert_eq!(store.save_drawing(scope, 0, 4, scene.clone()).unwrap(), 1);
+        assert_eq!(
+            store
+                .open_board(project.id, board.id)
+                .unwrap()
+                .drawing_generation,
+            4
+        );
         assert!(
             store
                 .save_drawing(scope, 0, 4, drawing("Different"))
@@ -1159,6 +1729,7 @@ mod tests {
                     "id": "arrow", "type": "arrow", "isDeleted": false,
                     "x": 4, "y": 3, "width": 9, "height": 5, "angle": 0,
                     "startBinding": { "elementId": format!("raqsh-card-{card_id}"), "gap": 2 },
+                    "link": format!("tauri://localhost/?element=raqsh-card-{card_id}&source=drawing"),
                     "elbowed": true, "points": [[0, 0], [5, 0], [5, 5], [9, 5]],
                     "strokeStyle": "dashed", "groupIds": ["examples"]
                 }),
@@ -1193,7 +1764,434 @@ mod tests {
         assert_ne!(new_card, card_id);
         expected.elements[0]["startBinding"]["elementId"] =
             Value::String(format!("raqsh-card-{new_card}"));
+        expected.elements[0]["link"] = Value::String(format!(
+            "tauri://localhost/?element=raqsh-card-{new_card}&source=drawing"
+        ));
         assert_eq!(copied.drawing.excalidraw.unwrap(), expected);
+    }
+
+    #[test]
+    fn archived_verification_confirmation_rejects_a_different_set_of_the_same_size() {
+        use board_domain::verification::{CheckResult, VerificationDraft};
+        let folder = Folder::new();
+        let mut store = Store::open(&folder.database()).unwrap();
+        let project = store.add_project(&folder.0).unwrap().id;
+        let board = store.create_board(project, "Archived checks").unwrap().id;
+        let scope = store.open_board(project, board).unwrap().scope;
+        let mut first = operation();
+        let Change::SetNode { node } = &first.changes[0] else {
+            unreachable!()
+        };
+        let first_card = node.id;
+        let second_card = Id::new_v4();
+        first.changes.push(Change::SetNode {
+            node: Node {
+                id: second_card,
+                order: 1,
+                ..node.clone()
+            },
+        });
+        store.apply(scope, first).unwrap();
+        for card in [first_card, second_card] {
+            store
+                .record_verification(
+                    scope,
+                    card,
+                    Id::new_v4(),
+                    VerificationDraft {
+                        title: "Native smoke test".into(),
+                        result: CheckResult::Passed,
+                        revision: "fixture".into(),
+                        reference: None,
+                    },
+                )
+                .unwrap();
+        }
+        let deleted = store
+            .apply(
+                scope,
+                Operation {
+                    id: Id::new_v4(),
+                    expected_revision: 1,
+                    changes: vec![Change::RemoveNode { id: first_card }],
+                },
+            )
+            .unwrap();
+        let reviewed = store.archived_verification(scope, None).unwrap();
+        assert_eq!(reviewed.count, 1);
+        let mut changes = deleted.inverse;
+        changes.push(Change::RemoveNode { id: second_card });
+        store
+            .apply(
+                scope,
+                Operation {
+                    id: Id::new_v4(),
+                    expected_revision: 2,
+                    changes,
+                },
+            )
+            .unwrap();
+        let refreshed = store
+            .archived_verification(scope, Some(&reviewed.token))
+            .unwrap();
+        assert_eq!(refreshed.count, 1);
+        assert!(!refreshed.cleared);
+        assert_ne!(refreshed.token, reviewed.token);
+        assert_eq!(store.archived_verification(scope, None).unwrap().count, 1);
+        assert!(
+            store
+                .archived_verification(scope, Some(&refreshed.token))
+                .unwrap()
+                .cleared
+        );
+        assert_eq!(
+            store.board_verification(scope).unwrap()[0].card_id,
+            first_card
+        );
+    }
+
+    #[test]
+    fn desktop_edit_commits_graph_and_drawing_and_replays_its_receipt() {
+        let folder = Folder::new();
+        let path = folder.database();
+        let mut store = Store::open(&path).unwrap();
+        let project = store.add_project(&folder.0).unwrap().id;
+        let board = store.create_board(project, "Mixed edit").unwrap().id;
+        let scope = store.open_board(project, board).unwrap().scope;
+        let op = operation();
+        let edit = || DesktopEdit {
+            drawing: Some(DrawingEdit {
+                expected: 0,
+                drawing: drawing("First"),
+            }),
+            undo_proof: None,
+        };
+        let (receipt, _, proof) = store.apply_desktop(scope, op.clone(), edit()).unwrap();
+        assert_eq!(receipt.drawing_revision, Some(1));
+        assert_eq!(
+            store.apply_desktop(scope, op.clone(), edit()).unwrap().0,
+            receipt
+        );
+        assert_eq!(
+            store.apply_desktop(scope, op.clone(), edit()).unwrap().2,
+            proof
+        );
+        let mismatch = DesktopEdit {
+            drawing: Some(DrawingEdit {
+                expected: 0,
+                drawing: drawing("Different"),
+            }),
+            undo_proof: None,
+        };
+        assert!(store.apply_desktop(scope, op.clone(), mismatch).is_err());
+        let undo = Operation {
+            id: Id::new_v4(),
+            expected_revision: 1,
+            changes: receipt.inverse.clone(),
+        };
+        let stale = DesktopEdit {
+            drawing: Some(DrawingEdit {
+                expected: 0,
+                drawing: Drawing::default(),
+            }),
+            undo_proof: Some(proof),
+        };
+        assert!(store.apply_desktop(scope, undo.clone(), stale).is_err());
+        assert_eq!(store.board_snapshot(scope).unwrap().nodes.len(), 1);
+        let undo_edit = DesktopEdit {
+            drawing: Some(DrawingEdit {
+                expected: 1,
+                drawing: Drawing::default(),
+            }),
+            undo_proof: Some(proof),
+        };
+        let (reverted, _, redo_proof) = store.apply_desktop(scope, undo, undo_edit).unwrap();
+        assert!(store.board_snapshot(scope).unwrap().nodes.is_empty());
+        let redo = Operation {
+            id: Id::new_v4(),
+            expected_revision: 2,
+            changes: reverted.inverse,
+        };
+        let redo_edit = DesktopEdit {
+            drawing: Some(DrawingEdit {
+                expected: 2,
+                drawing: drawing("First"),
+            }),
+            undo_proof: Some(redo_proof),
+        };
+        store.apply_desktop(scope, redo, redo_edit).unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        let opened = store.open_board(project, board).unwrap();
+        assert!(store.close_board(scope).is_err());
+        assert_eq!(opened.drawing, drawing("First"));
+        assert_eq!(opened.nodes.len(), 1);
+        let expired_scope = Operation {
+            id: Id::new_v4(),
+            expected_revision: 3,
+            changes: receipt.inverse,
+        };
+        assert!(
+            store
+                .apply_desktop(
+                    opened.scope,
+                    expired_scope,
+                    DesktopEdit {
+                        undo_proof: Some(proof),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        store.close_board(opened.scope).unwrap();
+        store.close_board(opened.scope).unwrap();
+    }
+
+    #[test]
+    fn desktop_undo_and_redo_survive_receipt_byte_pruning() {
+        let folder = Folder::new();
+        let mut store = Store::open(&folder.database()).unwrap();
+        let project = store.add_project(&folder.0).unwrap().id;
+        let board = store
+            .create_board(project, "Large undo history")
+            .unwrap()
+            .id;
+        let scope = store.open_board(project, board).unwrap().scope;
+        let Change::SetNode { node } = operation().changes.remove(0) else {
+            unreachable!()
+        };
+        let mut nodes: Vec<_> = (0..64)
+            .map(|order| Node {
+                id: Id::new_v4(),
+                order,
+                ..node.clone()
+            })
+            .collect();
+        let mut history = Vec::new();
+        let original = Id::new_v4();
+        for revision in 0..24 {
+            let description = char::from(b'a' + revision as u8)
+                .to_string()
+                .repeat(16 * 1024);
+            for node in &mut nodes {
+                node.description.clone_from(&description);
+            }
+            let operation = Operation {
+                id: if revision == 0 {
+                    original
+                } else {
+                    Id::new_v4()
+                },
+                expected_revision: revision,
+                changes: nodes
+                    .iter()
+                    .cloned()
+                    .map(|node| Change::SetNode { node })
+                    .collect(),
+            };
+            let (receipt, _, proof) = store
+                .apply_desktop(scope, operation, DesktopEdit::default())
+                .unwrap();
+            history.push((receipt.inverse, proof));
+        }
+        let exists: bool = store
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM receipts WHERE id = ?1)",
+                [original.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !exists,
+            "the first operation's replay receipt should be pruned"
+        );
+        let mut revision = 24;
+        for undoing in [true, false] {
+            let mut reversed = Vec::new();
+            while let Some((changes, proof)) = history.pop() {
+                let operation = Operation {
+                    id: Id::new_v4(),
+                    expected_revision: revision,
+                    changes,
+                };
+                let (receipt, _, proof) = store
+                    .apply_desktop(
+                        scope,
+                        operation,
+                        DesktopEdit {
+                            undo_proof: Some(proof),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                reversed.push((receipt.inverse, proof));
+                revision += 1;
+            }
+            history = reversed;
+            let opened = store.board_snapshot(scope).unwrap();
+            if undoing {
+                assert!(opened.nodes.is_empty());
+            } else {
+                assert_eq!(opened.nodes.len(), 64);
+                assert!(
+                    opened
+                        .nodes
+                        .iter()
+                        .all(|node| node.description.starts_with('x'))
+                );
+            }
+        }
+        assert_eq!(revision, 72);
+    }
+
+    #[test]
+    fn desktop_delete_and_undo_cover_more_than_64_dependencies() {
+        let folder = Folder::new();
+        let mut store = Store::open(&folder.database()).unwrap();
+        let project = store.add_project(&folder.0).unwrap().id;
+        let board = store.create_board(project, "Hub").unwrap().id;
+        let scope = store.open_board(project, board).unwrap().scope;
+        let mut nodes: Vec<_> = (0..65).flat_map(|_| operation().changes).collect();
+        let ids: Vec<_> = nodes
+            .iter()
+            .map(|change| match change {
+                Change::SetNode { node } => node.id,
+                _ => unreachable!(),
+            })
+            .collect();
+        let hub = ids[0];
+        let extra = nodes.pop().unwrap();
+        let op = |revision, changes| Operation {
+            id: Id::new_v4(),
+            expected_revision: revision,
+            changes,
+        };
+        store.apply(scope, op(0, nodes)).unwrap();
+        store.apply(scope, op(1, vec![extra])).unwrap();
+        let edges = ids[1..]
+            .iter()
+            .map(|&to| Change::SetEdge {
+                edge: Edge {
+                    id: Id::new_v4(),
+                    from: hub,
+                    to,
+                    kind: board_domain::EdgeKind::Dependency,
+                    revision: 0,
+                },
+            })
+            .collect();
+        store.apply(scope, op(2, edges)).unwrap();
+        let delete = op(3, vec![Change::RemoveNode { id: hub }]);
+        let (receipt, _, proof) = store
+            .apply_desktop(scope, delete, DesktopEdit::default())
+            .unwrap();
+        assert_eq!(receipt.changes.len(), 65);
+        assert!(store.board_snapshot(scope).unwrap().edges.is_empty());
+        store
+            .apply_desktop(
+                scope,
+                op(4, receipt.inverse),
+                DesktopEdit {
+                    undo_proof: Some(proof),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.board_snapshot(scope).unwrap().edges.len(), 64);
+    }
+
+    #[test]
+    fn desktop_undo_uses_status_attribution_from_the_saved_inverse() {
+        use board_ipc::{Apply, Call, Credential, Request, VERSION};
+        let folder = Folder::new();
+        let mut store = Store::open(&folder.database()).unwrap();
+        let project = store.add_project(&folder.0).unwrap().id;
+        let board = store.create_board(project, "Attribution").unwrap().id;
+        let scope = store.open_board(project, board).unwrap().scope;
+        let credential = Credential::new().unwrap();
+        store.pair(scope, "Agent", false, &credential).unwrap();
+        store
+            .bridge(Request {
+                version: VERSION,
+                request_id: Id::new_v4(),
+                credential: credential.clone(),
+                call: Call::BoardApply(Apply {
+                    board_id: board,
+                    operation: operation(),
+                }),
+            })
+            .unwrap();
+        let mut node = store.board_snapshot(scope).unwrap().nodes.remove(0);
+        assert_eq!(node.status_source, Some(credential.binding_id));
+        node.status = Status::Done;
+        let change = Operation {
+            id: Id::new_v4(),
+            expected_revision: 1,
+            changes: vec![Change::SetNode { node }],
+        };
+        let (receipt, _, proof) = store
+            .apply_desktop(scope, change, DesktopEdit::default())
+            .unwrap();
+        assert_eq!(
+            store.board_snapshot(scope).unwrap().nodes[0].status_source,
+            None
+        );
+        let restore = Operation {
+            id: Id::new_v4(),
+            expected_revision: 2,
+            changes: receipt.inverse,
+        };
+        store
+            .apply_desktop(
+                scope,
+                restore,
+                DesktopEdit {
+                    undo_proof: Some(proof),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.board_snapshot(scope).unwrap().nodes[0].status_source,
+            Some(credential.binding_id)
+        );
+    }
+
+    #[test]
+    fn mcp_board_creation_observes_the_project_quota_and_replays() {
+        use board_ipc::{Call, Credential, Open, Request, VERSION};
+        let folder = Folder::new();
+        let mut store = Store::open(&folder.database()).unwrap();
+        let project = store.add_project(&folder.0).unwrap().id;
+        let seed = store.create_board(project, "Seed").unwrap().id;
+        let scope = store.open_board(project, seed).unwrap().scope;
+        let credential = Credential::new().unwrap();
+        store
+            .pair(scope, "Project agent", true, &credential)
+            .unwrap();
+        let tx = store.db.transaction().unwrap();
+        for _ in 0..126 {
+            Store::insert_board(&tx, project, "Fixture board", None).unwrap();
+        }
+        tx.commit().unwrap();
+        let create = |id| Request {
+            version: VERSION,
+            request_id: Id::new_v4(),
+            credential: credential.clone(),
+            call: Call::BoardOpen(Open {
+                project_id: Some(project),
+                board_id: None,
+                title: Some("Agent board".into()),
+                operation_id: Some(id),
+            }),
+        };
+        let id = Id::new_v4();
+        let first = store.bridge(create(id)).unwrap().0;
+        assert_eq!(store.bridge(create(id)).unwrap().0, first);
+        let error = store.bridge(create(Id::new_v4())).err().unwrap();
+        assert!(error.message.contains("128-board limit"));
     }
 
     #[test]
@@ -1219,6 +2217,7 @@ mod tests {
             params![board.to_string(), project.to_string()]).unwrap();
         let (_, changes, inverse) = Graph::default().reduce(0, &operation).unwrap();
         let receipt = Receipt {
+            drawing_revision: None,
             revision: 1,
             changes,
             inverse,
@@ -1250,6 +2249,87 @@ mod tests {
         assert_eq!(
             store.desktop_deltas(open.scope, 0).unwrap().deltas[0].revision,
             1
+        );
+        drop(store);
+        let backup = path.with_extension("pre-v4.sqlite3");
+        let snapshot =
+            Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            snapshot
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            snapshot
+                .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        drop(snapshot);
+        let restore_fixture = path.with_file_name("restored.sqlite3");
+        fs::copy(backup, &restore_fixture).unwrap();
+        let mut restored = Store::open(&restore_fixture).unwrap();
+        assert_eq!(
+            restored
+                .open_board(project, board)
+                .unwrap()
+                .board
+                .semantic_revision,
+            1
+        );
+    }
+
+    #[test]
+    fn limits_history_and_requires_a_snapshot_for_pre_pairing_revisions() {
+        use board_ipc::{Call, Credential, Get, Request, VERSION};
+
+        let folder = Folder::new();
+        let mut store = Store::open(&folder.database()).unwrap();
+        let project = store.add_project(&folder.0).unwrap();
+        let board = store.create_board(project.id, "History").unwrap();
+        let scope = store.open_board(project.id, board.id).unwrap().scope;
+        let first = operation();
+        store.apply(scope, first.clone()).unwrap();
+        let credential = Credential::new().unwrap();
+        store.pair(scope, "New reader", false, &credential).unwrap();
+        let read = |after| Request {
+            version: VERSION,
+            request_id: Id::new_v4(),
+            credential: credential.clone(),
+            call: Call::BoardGet(Get {
+                board_id: board.id,
+                section: None,
+                offset: None,
+                since_revision: Some(after),
+                revision: None,
+            }),
+        };
+        assert_eq!(
+            store.bridge(read(0)).err().unwrap().code,
+            "snapshot_required"
+        );
+        let mut last = first.clone();
+        for expected in 1..=260 {
+            last.id = Id::new_v4();
+            last.expected_revision = expected;
+            store.apply(scope, last.clone()).unwrap();
+            if expected == 1 {
+                assert!(store.bridge(read(1)).is_ok());
+            }
+        }
+        let page = store.desktop_deltas(scope, 0).unwrap();
+        assert!(page.snapshot.is_some());
+        assert_eq!(page.next_revision, 261);
+        assert_eq!(store.apply(scope, last).unwrap().revision, 261);
+        assert!(store.apply(scope, first).is_err());
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM receipts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            256
         );
     }
 
@@ -1376,6 +2456,13 @@ mod tests {
             first
         );
         store.revoke_pairing(open.scope, a.binding_id).unwrap();
+        store.revoke_pairing(open.scope, a.binding_id).unwrap();
+        assert_eq!(
+            store
+                .inactive_pairings(vec![a.binding_id, b.binding_id])
+                .unwrap(),
+            vec![a.binding_id]
+        );
         assert_eq!(
             store
                 .bridge(request(&a, make_ack(board.id)))
@@ -1384,6 +2471,93 @@ mod tests {
                 .code,
             "forbidden"
         );
+    }
+
+    #[test]
+    fn retention_preserves_acknowledged_feedback_until_its_response() {
+        use board_ipc::{Ack, Call, Credential, GetFeedback, Post, Request, VERSION};
+        let folder = Folder::new();
+        let path = folder.database();
+        let mut store = Store::open(&path).unwrap();
+        let project = store.add_project(&folder.0).unwrap();
+        let board = store.create_board(project.id, "Board").unwrap();
+        let scope = store.open_board(project.id, board.id).unwrap().scope;
+        let agent = Credential::new().unwrap();
+        store.pair(scope, "Agent", false, &agent).unwrap();
+        let request = |call| Request {
+            version: VERSION,
+            request_id: Id::new_v4(),
+            credential: agent.clone(),
+            call,
+        };
+        let feedback_id = Id::new_v4();
+        let ack_id = Id::new_v4();
+        store
+            .queue_feedback(scope, agent.binding_id, feedback_id, "Long task")
+            .unwrap();
+        store
+            .bridge(request(Call::BoardGetFeedback(GetFeedback {
+                board_id: board.id,
+                after: None,
+            })))
+            .unwrap();
+        store
+            .bridge(request(Call::BoardAckFeedback(Ack {
+                board_id: board.id,
+                feedback_id,
+                operation_id: ack_id,
+            })))
+            .unwrap();
+
+        // Simulate a v3 library at the old retention limit, with an open item first.
+        store.db.execute_batch("DROP INDEX feedback_terminal; CREATE INDEX feedback_terminal ON feedback(board_id, terminal_index DESC, sequence DESC) WHERE state IN ('acknowledged','cancelled'); PRAGMA user_version=3;").unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE feedback SET terminal_index=1 WHERE id=?1",
+                [feedback_id.to_string()],
+            )
+            .unwrap();
+        store.db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO feedback(id,binding_id,board_id,revision,text,state,created_at,terminal_index)
+             SELECT printf('00000000-0000-4000-8000-%012x',i),?1,?2,0,'Cancelled','cancelled',0,i FROM n",
+            params![agent.binding_id.to_string(), board.id.to_string()]).unwrap();
+        store
+            .db
+            .execute("UPDATE history_clock SET value=512", [])
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert!(path.with_extension("pre-v4.sqlite3").is_file());
+        let scope = store.open_board(project.id, board.id).unwrap().scope;
+        let cancelled = Id::new_v4();
+        let another = Id::new_v4();
+        for id in [cancelled, another] {
+            store
+                .queue_feedback(scope, agent.binding_id, id, "Later task")
+                .unwrap();
+            store.cancel_feedback(scope, id).unwrap();
+        }
+        let operation_id = Id::new_v4();
+        let post = || {
+            request(Call::BoardPostResponse(Post {
+                board_id: board.id,
+                feedback_id,
+                ack_id,
+                operation_id,
+                text: "Complete".into(),
+            }))
+        };
+        let posted = store.bridge(post()).unwrap().0;
+        assert_eq!(posted["response"], "Complete");
+        assert_eq!(store.bridge(post()).unwrap().0, posted);
+        let total: u32 = store
+            .db
+            .query_row("SELECT count(*) FROM feedback", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 512);
     }
 
     #[test]
