@@ -1,13 +1,13 @@
 # Raqsh landing page
 
-Build and preview with Nida 0.8.5 or newer from the repository root.
+Build from the repository root with Nida 0.8.5 or newer and jq. Signed release builds also use curl and Minisign.
 
 ```sh
 sh site/build.sh --base-url http://127.0.0.1:1702/
 python3 -m http.server 1702 --directory site/public
 ```
 
-The static output is in `site/public/`. The build copies the repository’s installer into that directory. Use `sh site/build.sh` for the production URL configured in `config.toml`.
+The static output is in `site/public/`. For a signed release, the build copies the installer verified for the selected tag into that directory. Use `sh site/build.sh` for the production URL configured in `config.toml`.
 
 The screenshots show `static/examples/raqsh-release-board.raqsh` open in the native macOS app during a live Codex pairing. The cropped images highlight queued feedback and the acknowledged task update. Each links to the full app screenshot. Open the example with **Import board** in Raqsh.
 
@@ -19,18 +19,18 @@ The **Publish website** workflow deploys changes to `site/` from `main` and supp
 
 ## Trial pricing
 
-The pricing section uses `license_price` in `data/downloads.toml`. Once the
-verified managed build is the latest public release and checkout is ready,
-set `license_product` to the Ko-fi listing, `trial_terms` to the approved
-versioned terms URL and `license_origin` to the licence service HTTPS origin.
-These three values switch the page from the current noncommercial download
-to the managed trial. The purchase button opens the licence account so
-buyers can claim any offer and start a checkout that Raqsh can fulfil
-automatically. Set the service's `RAQSH_KOFI_URL` to the same product URL
-and verify a real payment through the Ko-fi webhook before enabling these
-website links.
-Keep the `#licensing` and `#pricing` anchors for existing links.
+Set `data/release.json` to the exact public tag to feature. The historical
+`v0.3.0` pin serves the PolyForm packages directly. For later tags the
+build verifies the immutable release, signed manifests, package digests,
+licence edition, and bundled terms. Links for packages, installer and
+managed terms all target the selected release.
 
-## Linux downloads
+Set `license_product` in `data/downloads.toml` after verifying a real
+payment through the service. Checkout is shown for a verified managed
+release and opens the account page at the origin embedded in that release.
+Clear the field to pause purchase links while keeping the managed download
+available. Keep the `#licensing` and `#pricing` anchors for existing links.
 
-The website installer defaults to a user install and checks release assets against `SHA256SUMS`. Set `linux_archive` in `data/downloads.toml` to `raqsh-linux-x86_64.tar.gz` once the latest public release includes that file. The download page links to the current DEB, RPM and macOS ZIP while the archive link is pending.
+Copy the approved managed section of the [EULA](content/eula.md) into
+`branding/TRIAL-TERMS.txt` before tagging. Review the [privacy notice](content/privacy.md)
+against the production deployment before opening checkout.

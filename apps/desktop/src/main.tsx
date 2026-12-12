@@ -57,16 +57,15 @@ function Workspace() {
   const importInput = useRef<HTMLInputElement>(null);
   const boardFocus = useRef<string>();
   const readOnly = !!edition.trialDays && licenseStatus?.state !== "licensed" && licenseStatus?.state !== "trial"
-    && licenseStatus?.state !== "managed";
+    && licenseStatus?.state !== "offlineLicensed" && licenseStatus?.state !== "managed";
 
   useEffect(() => {
     if (!edition.trialDays || !Editor) return;
     let timer = 0;
     let disposed = false;
     let lastRenewal = 0;
-    let lastPurchaseCheck = 0;
     let renewing = false;
-    function refresh(checkPurchase = false) {
+    function refresh(onReturn = false) {
       if (disposed) return;
       clearTimeout(timer);
       const request = ++licenseRequest.current;
@@ -78,14 +77,17 @@ function Workspace() {
           timer = window.setTimeout(refresh, status.refreshAfterSeconds * 1000 + 100);
         }
         const now = Date.now();
-        const purchaseCheck = checkPurchase && now - lastPurchaseCheck >= 5_000
-          && ((status.state === "managed" && status.kind === "trial") || status.state === "activationRequired");
-        const renewalDue = status.state === "managed" && status.renew && now - lastRenewal >= 4 * 3600_000;
-        if ((purchaseCheck || renewalDue) && !renewing) {
-          if (purchaseCheck) lastPurchaseCheck = now;
-          if (renewalDue) lastRenewal = now;
+        const expired = status.state === "managedExpired";
+        const canRenew = (status.state === "managed" || expired) && status.canRenew;
+        const renewOnReturn = onReturn && (expired || status.state === "managed" && status.kind === "trial");
+        const interval = expired ? 60_000 : 4 * 3600_000;
+        const scheduled = expired || status.state === "managed" && status.renew;
+        if (expired && canRenew) timer = window.setTimeout(refresh, interval);
+        if (canRenew && !renewing && ((renewOnReturn && now - lastRenewal >= 5_000)
+          || (scheduled && now - lastRenewal >= interval))) {
+          lastRenewal = now;
           renewing = true;
-          void invoke<LicenseStatus>("renew_managed_licence", { ifRegistered: purchaseCheck }).then(() => refresh()).catch(() => {
+          void invoke<LicenseStatus>("renew_managed_licence", { ifSignedIn: true }).then(() => refresh()).catch(() => {
             // The cached grant remains authoritative while the service is unreachable.
           }).finally(() => { renewing = false; });
         }
@@ -104,6 +106,7 @@ function Workspace() {
     const subscription = listen("licence-edit-blocked", () => refresh());
     const checkAfterFocus = () => refresh(true);
     window.addEventListener("focus", checkAfterFocus);
+    window.addEventListener("online", checkAfterFocus);
     return () => {
       disposed = true;
       refreshLicence.current = undefined;
@@ -111,6 +114,7 @@ function Workspace() {
       clearTimeout(timer);
       void subscription.then((stop) => stop()).catch(() => {});
       window.removeEventListener("focus", checkAfterFocus);
+      window.removeEventListener("online", checkAfterFocus);
     };
   }, []);
 
@@ -322,7 +326,7 @@ function Workspace() {
             <div>
               <h1>{brand.displayName}</h1>
               {edition.trialDays ? <button type="button" className="edition-label licence-link" onClick={(event) => openAbout(event.currentTarget)}>
-                {licenseStatus?.state === "licensed" || (licenseStatus?.state === "managed" && licenseStatus.kind === "paid") ? "Licensed"
+                {(licenseStatus?.state === "licensed" || licenseStatus?.state === "offlineLicensed") || (licenseStatus?.state === "managed" && licenseStatus.kind === "paid") ? "Licensed"
                   : licenseStatus?.state === "expired" ? "Trial ended"
                     : licenseStatus?.state === "managed" ? "Free trial" : edition.label}
               </button> : <p className="edition-label">{edition.label}</p>}

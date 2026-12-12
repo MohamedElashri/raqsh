@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { DAY, PAID_LEASE, opaque, signer } from "./protocol.mjs";
+import { opaque, signer } from "./protocol.mjs";
 import { service } from "./server.mjs";
 import { Entitlements } from "./store.mjs";
 
@@ -30,7 +30,7 @@ test("administrator sessions, CSRF, replay protection and browser operations", a
       return "verified-administrator";
     },
   };
-  const app = service({ origin, ledger, issuer, adminAuth });
+  const app = service({ origin, ledger, issuer, renewalKey: Buffer.alloc(32, 7), adminAuth });
   await new Promise((resolve) => app.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
     await new Promise((resolve) => app.close(resolve));
@@ -73,18 +73,14 @@ test("administrator sessions, CSRF, replay protection and browser operations", a
   assert.equal((await action("refund", { reference: "order-1" })).status, 400);
   assert.equal((await action("refund", { reference: "order-1", confirm: "yes" })).status, 303);
   assert.equal(ledger.account(owner).paid, false);
-  const request = parameters({ days: "9" });
-  assert.equal((await post("/admin/extend", adminCookie, request)).status, 303);
-  assert.equal((await post("/admin/extend", adminCookie, request)).status, 303);
-  assert.equal((await post("/admin/extend", adminCookie, { ...request, days: "10" })).status, 400);
-  assert.equal(ledger.db.prepare("SELECT extra FROM trial_adjustment WHERE owner=?").get(owner).extra, 9 * DAY);
-  assert.equal((await action("courtesy", { days: "" })).status, 303);
-  assert.deepEqual({ ...ledger.account(owner).courtesy }, { expiry: null });
-  assert.equal((await action("revoke-courtesy", { confirm: "yes" })).status, 303);
-  assert.equal(ledger.account(owner).courtesy, undefined);
-  const purchaseOffer = { kind: "discount", amount: "20", code: "SALE2026", claims: "2", expiry: "", checkout: "https://ko-fi.com/s/test?offer=SALE2026" };
+  assert.equal((await action("extend", { days: "9" })).status, 404);
+  assert.equal((await action("courtesy", { days: "" })).status, 404);
+  const purchaseOffer = { amount: "20", code: "SALE2026", claims: "2", expiry: "", checkout: "https://ko-fi.com/s/test?offer=SALE2026" };
   assert.equal((await action("create-offer", { ...purchaseOffer, checkout: "https://ko-fi.com.example.test/foo" })).status, 400);
-  assert.equal((await action("create-offer", purchaseOffer)).status, 303);
+  const offerRequest = parameters(purchaseOffer);
+  assert.equal((await post("/admin/create-offer", adminCookie, offerRequest)).status, 303);
+  assert.equal((await post("/admin/create-offer", adminCookie, offerRequest)).status, 303);
+  assert.equal((await post("/admin/create-offer", adminCookie, { ...offerRequest, amount: "30" })).status, 400);
   assert.equal((await post("/account/redeem", customerCookie, { csrf: account.csrf, code: "sale2026" })).status, 303);
   const offered = await (await get("/account?claimed=1", customerCookie)).text();
   assert.match(offered, /20% discount/u);
@@ -92,12 +88,7 @@ test("administrator sessions, CSRF, replay protection and browser operations", a
   assert.equal(ledger.account(owner).paid, false);
   assert.equal((await action("disable-offer", { code: "SALE2026" })).status, 303);
   assert.equal(ledger.account(owner).checkout, undefined);
-  assert.equal((await action("create-offer", { kind: "courtesy", amount: "2", code: "FREE2", claims: "1", expiry: "" })).status, 303);
-  assert.equal((await post("/account/redeem", customerCookie, { csrf: account.csrf, code: "free2" })).status, 303);
-  assert.equal(ledger.account(owner).courtesy.expiry, moment + 2 * DAY);
-  assert.throws(() => ledger.redeem(second, "free2"), { code: "offer_limit" });
-  assert.equal(ledger.redeem(owner, "free2"), "courtesy");
-  assert.equal(ledger.account(owner).courtesy.expiry, moment + 2 * DAY);
+  assert.equal((await action("create-offer", { ...purchaseOffer, amount: "100", code: "FREE2" })).status, 400);
   assert.equal((await action("purchase", { account: second, reference: "recovery-order" })).status, 303);
   assert.equal((await action("delete-account", { account: second, confirm: "yes" })).status, 303);
   assert.equal((await action("recover", { reference: "recovery-order", confirm: "yes" })).status, 303);
@@ -109,12 +100,22 @@ test("administrator sessions, CSRF, replay protection and browser operations", a
   const path = join(root, "downloaded.sqlite");
   writeFileSync(path, Buffer.from(await backup.arrayBuffer()));
   const snapshot = new DatabaseSync(path, { readOnly: true });
-  assert.equal(snapshot.prepare("SELECT count(*) AS total FROM admin_action WHERE action='extend'").get().total, 1);
+  assert.equal(snapshot.prepare("SELECT count(*) AS total FROM admin_action WHERE action='create-offer'").get().total, 1);
   assert.equal(snapshot.prepare("PRAGMA quick_check").get().quick_check, "ok");
   snapshot.close();
-  assert.equal((await action("hold", { confirm: "yes" })).status, 303);
-  assert.equal(ledger.adminView().hold, moment + PAID_LEASE);
-  assert.equal(ledger.session(customer), undefined);
+  assert.equal((await action("hold", { confirm: "yes" })).status, 404);
+  assert.equal((await post("/account/offline-licence", customerCookie, { csrf: account.csrf })).status, 403);
+  ledger.retire();
+  const unpaid = ledger.createSession("unpaid");
+  assert.equal((await post("/account/offline-licence", `__Host-raqsh-license=${unpaid}`,
+    { csrf: ledger.session(unpaid).csrf })).status, 403);
+  const retirement = await post("/account/offline-licence", customerCookie, { csrf: account.csrf });
+  assert.equal(retirement.status, 200);
+  assert.equal(retirement.headers.get("cache-control"), "no-store");
+  assert.match(retirement.headers.get("content-disposition"), /attachment/u);
+  const [, payload] = (await retirement.text()).trim().split(".");
+  assert.deepEqual(JSON.parse(Buffer.from(payload, "base64url")),
+    { v: 3, iss: origin, aud: "raqsh.desktop.v3", sub: owner, kind: "offline", trialEnd: null, iat: moment, exp: null });
   assert.equal((await post("/admin/logout", adminCookie, { csrf })).status, 303);
   assert.equal((await action("purchase", { reference: "blocked" })).status, 403);
 });

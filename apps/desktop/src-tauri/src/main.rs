@@ -20,6 +20,38 @@ fn main() -> tauri::Result<()> {
         return Ok(());
     }
 
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--release-metadata")
+    {
+        println!(
+            "version={}\nschema={}",
+            env!("CARGO_PKG_VERSION"),
+            board_store::DB_VERSION
+        );
+        return Ok(());
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--licence-release")
+    {
+        use sha2::{Digest, Sha256};
+        let edition = include_str!("../generated/edition");
+        let service: serde_json::Value =
+            serde_json::from_str(include_str!("../generated/licence-service.json"))
+                .unwrap_or_default();
+        let terms = include_bytes!("../generated/Raqsh-LICENSE.txt");
+        println!(
+            "{}",
+            serde_json::json!({
+                "tag": concat!("v", env!("CARGO_PKG_VERSION")),
+                "edition": edition,
+                "origin": service.get("origin"),
+                "termsSha256": format!("{:x}", Sha256::digest(terms)),
+            })
+        );
+        return Ok(());
+    }
     #[cfg(all(target_os = "macos", feature = "macos-live-test"))]
     let live_test = std::env::args().find_map(|arg| match arg.as_str() {
         "--macos-live=edit" => Some("edit"),
@@ -82,6 +114,8 @@ fn main() -> tauri::Result<()> {
             licensing::managed::begin_managed_licence,
             licensing::managed::complete_managed_licence,
             licensing::managed::renew_managed_licence,
+            licensing::managed::sign_out_managed_licence,
+            licensing::managed::install_managed_offline_licence,
             licensing::managed::open_licence_account,
             commands::list_projects,
             commands::choose_project,

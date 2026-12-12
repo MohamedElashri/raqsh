@@ -9,7 +9,7 @@ function verifyLedger(db) {
     throw new Error("The licence ledger failed its integrity check.");
   }
   if (!db.prepare("SELECT hold FROM control WHERE id=1").get()) throw new Error("The licence ledger is incomplete.");
-  for (const table of ["account", "purchase", "device"]) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
+  for (const table of ["account", "purchase"]) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
 }
 
 export function verifySnapshot(path) {
@@ -25,15 +25,15 @@ export async function withSnapshot(source, use) {
     await backup(source, path);
     const copy = new DatabaseSync(path);
     try {
-      // Preserve accounts and reservations while dropping transient authorization data.
+      // Preserve accounts and grant expiry while dropping transient authorization data.
       copy.exec(`PRAGMA journal_mode=DELETE;
         PRAGMA secure_delete=ON;
         BEGIN;
-        DELETE FROM session;
-        DELETE FROM pairing;
-        DELETE FROM challenge;`);
-      if (copy.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_intent'").get()) {
-        copy.exec("DELETE FROM checkout_intent;");
+        DELETE FROM session;`);
+      for (const table of ["desktop_sign_in", "pairing", "challenge", "checkout_intent"]) {
+        if (copy.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) {
+          copy.exec(`DELETE FROM ${table};`);
+        }
       }
       copy.exec("COMMIT; VACUUM;");
       verifyLedger(copy);

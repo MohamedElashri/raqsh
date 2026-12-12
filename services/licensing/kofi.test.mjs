@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { koFiPayments, priceInCents } from "./kofi.mjs";
-import { opaque, signer } from "./protocol.mjs";
+import { digest, opaque, signer } from "./protocol.mjs";
 import { service } from "./server.mjs";
 import { withSnapshot } from "./snapshot.mjs";
 import { Entitlements } from "./store.mjs";
 
-test("Ko-fi confirms a checkout for the verified owner and preserves existing device slots", async (t) => {
+test("Ko-fi confirms a checkout for the verified owner and updates the personal entitlement across sign-ins", async (t) => {
   const origin = "https://licence.example.test";
   const product = "https://ko-fi.com/s/example";
   const directory = mkdtempSync(join(tmpdir(), "raqsh-kofi-test-"));
@@ -32,7 +32,7 @@ test("Ko-fi confirms a checkout for the verified owner and preserves existing de
     async finish() { return { subject: "checkout-buyer", emailKey: ownerKey }; },
   };
   const customerIssuer = signer(origin, generateKeyPairSync("ed25519").privateKey);
-  const server = service({ origin, ledger, issuer: customerIssuer, auth, product, payments });
+  const server = service({ origin, ledger, issuer: customerIssuer, auth, product, payments, renewalKey: key });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
     await new Promise((resolve) => server.close(resolve));
@@ -62,17 +62,14 @@ test("Ko-fi confirms a checkout for the verified owner and preserves existing de
     }) };
   };
   const status = async () => (await (await get("/account/checkout/status", customer)).json()).status;
-  const activation = () => {
-    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-    const pairing = ledger.createPairing(publicKey.export({ format: "jwk" }).x);
-    ledger.approvePairing(pairing.id, owner);
-    const proof = (purpose, id, nonce) => sign(null, Buffer.from(
-      `Raqsh licence proof v1\n${origin}\n${purpose}\n${id}\n${nonce}`), privateKey).toString("base64url");
-    return { grant: ledger.finishPairing(pairing.id, proof("activate", pairing.id, pairing.id)), proof };
+  const signIn = () => {
+    const secret = opaque();
+    const flow = ledger.createSignIn(digest(secret));
+    ledger.approveSignIn(flow.id, owner);
+    return ledger.finishSignIn(flow.id, secret, key);
   };
-  const { grant, proof } = activation();
-  activation();
-  activation();
+  const { grant, renewal } = signIn();
+  for (let count = 0; count < 5; count++) assert.equal(signIn().renewal, renewal);
   assert.equal(grant.kind, "trial");
   assert.equal((await get("/account/checkout/status")).status, 401);
   assert.equal(await status(), "closed");
@@ -111,7 +108,7 @@ test("Ko-fi confirms a checkout for the verified owner and preserves existing de
   assert.equal(await status(), "pending");
   assert.equal(ledger.account(owner).paid, false);
 
-  ledger.createOffer({ code: "SAVE20", kind: "discount", amount: 20,
+  ledger.createOffer({ code: "SAVE20", amount: 20,
     checkout: product + "?offer=SAVE20", maxClaims: 1, expiry: null });
   ledger.redeem(owner, "SAVE20");
   assert.equal((await newCheckout()).status, 303);
@@ -125,9 +122,8 @@ test("Ko-fi confirms a checkout for the verified owner and preserves existing de
   assert.equal(await status(), "paid");
   assert.equal(ledger.adminView(owner).orders.length, 1);
   assert.match(await (await get("/account", customer)).text(), /Paid licence/u);
-  assert.throws(activation, { code: "device_limit" });
-  const nonce = ledger.challenge(grant.device);
-  assert.equal(ledger.renew(grant.device, nonce, proof("renew", grant.device, nonce)).kind, "paid");
+  assert.equal(signIn().grant.kind, "paid");
+  assert.equal(ledger.renew(renewal, key).kind, "paid");
   ledger.refund(transaction, owner);
   assert.equal((await webhook({ kofi_transaction_id: transaction })).response.status, 200);
   assert.equal(ledger.account(owner).paid, false);
@@ -136,7 +132,10 @@ test("Ko-fi confirms a checkout for the verified owner and preserves existing de
   const recoveryOwner = ledger.session(recoveryToken).owner;
   ledger.beginCheckout(recoveryOwner, emailKey, product, priceInCents);
   assert.ok(ledger.checkoutIntent(recoveryOwner, emailKey));
-  ledger.holdAfterRestore();
+  ledger.prepareRestore();
   assert.equal(ledger.checkoutIntent(recoveryOwner, emailKey), undefined);
-  assert.throws(() => ledger.beginCheckout(recoveryOwner, emailKey, product, priceInCents), { code: "issuance_paused" });
+  ledger.beginCheckout(recoveryOwner, emailKey, product, priceInCents);
+  assert.ok(ledger.checkoutIntent(recoveryOwner, emailKey));
+  ledger.retire();
+  assert.throws(() => ledger.beginCheckout(recoveryOwner, emailKey, product, priceInCents), { code: "sales_closed" });
 });

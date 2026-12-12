@@ -1,17 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { DAY, DEVICES, LicenceError, PAID_LEASE, TRIAL, TRIAL_LEASE, decode, digest, opaque, uuid, verifyProof } from "./protocol.mjs";
+import { DAY, LicenceError, PAID_LEASE, TRIAL, TRIAL_LEASE, decode, digest, opaque, renewalProof, uuid } from "./protocol.mjs";
 
 const invalid = () => new LicenceError(400, "invalid_request", "Invalid licence request.");
-const unavailable = () => new LicenceError(403, "installation_inactive", "This installation is no longer active.");
-const gone = () => new LicenceError(410, "challenge_expired", "Start a new licence request.");
+const unavailable = () => new LicenceError(403, "account_sign_in_required", "Sign in to your Raqsh account again.");
+const gone = () => new LicenceError(410, "sign_in_expired", "Start a new Raqsh sign-in.");
 const ttl = 10 * 60;
 const CHECKOUT_WINDOW = 2 * 3600;
 const MAX_DATE = 4_102_444_800;
-const extendBy = (until, days) => {
-  if (!Number.isSafeInteger(days) || days < 1 || days > 365 || until + days * DAY > MAX_DATE) throw invalid();
-  return until + days * DAY;
-};
+const receiptProof = (subject, reference) => digest(`Raqsh receipt recovery v1
+${subject}
+${reference}`);
 const normalizeOffer = (code) => typeof code === "string" && /^[A-Za-z0-9.-]{4,40}$/u.test(code.trim()) ? code.trim().toUpperCase() : null;
 
 export function koFiLink(value) {
@@ -37,18 +36,9 @@ export class Entitlements {
         reference TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES account(id), refunded INTEGER
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS active_purchase ON purchase(owner) WHERE refunded IS NULL;
-      CREATE TABLE IF NOT EXISTS device (
-        id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES account(id), key TEXT NOT NULL UNIQUE,
-        grant_end INTEGER NOT NULL DEFAULT 0, revoked INTEGER, label TEXT NOT NULL
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS device_owner ON device(owner);
-      CREATE TABLE IF NOT EXISTS pairing (
-        id TEXT PRIMARY KEY, key TEXT NOT NULL, expiry INTEGER NOT NULL,
-        owner TEXT REFERENCES account(id), grant TEXT
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS challenge (
-        id TEXT PRIMARY KEY, installation TEXT NOT NULL REFERENCES device(id) ON DELETE CASCADE,
-        expiry INTEGER NOT NULL
+      CREATE TABLE IF NOT EXISTS desktop_sign_in (
+        id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, expiry INTEGER NOT NULL,
+        owner TEXT REFERENCES account(id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS session (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES account(id), csrf TEXT NOT NULL, expiry INTEGER NOT NULL
@@ -64,7 +54,7 @@ export class Entitlements {
         reference TEXT PRIMARY KEY, reason TEXT NOT NULL, received INTEGER NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS control (id INTEGER PRIMARY KEY CHECK(id=1), hold INTEGER NOT NULL) STRICT;
-      INSERT OR IGNORE INTO control VALUES (1, 0);
+      INSERT OR IGNORE INTO control (id, hold) VALUES (1, 0);
       CREATE TABLE IF NOT EXISTS trial_adjustment (
         owner TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
         extra INTEGER NOT NULL, deadline INTEGER
@@ -86,6 +76,38 @@ export class Entitlements {
         target TEXT NOT NULL, reason TEXT NOT NULL, timestamp INTEGER NOT NULL
       ) STRICT;
     `);
+    this.transaction(() => {
+      const accountColumns = this.db.prepare("PRAGMA table_info(account)").all().map(({ name }) => name);
+      if (!accountColumns.includes("grant_end")) {
+        this.db.exec("ALTER TABLE account ADD COLUMN grant_end INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!accountColumns.includes("renewal_epoch")) {
+        this.db.exec("ALTER TABLE account ADD COLUMN renewal_epoch TEXT NOT NULL DEFAULT ''");
+      }
+      const purchaseColumns = this.db.prepare("PRAGMA table_info(purchase)").all().map(({ name }) => name);
+      if (!purchaseColumns.includes("receipt_proof")) {
+        this.db.exec("ALTER TABLE purchase ADD COLUMN receipt_proof TEXT");
+        const save = this.db.prepare("UPDATE purchase SET receipt_proof=? WHERE reference=?");
+        for (const { reference, subject } of this.db.prepare(`SELECT reference, subject FROM purchase
+          JOIN account ON account.id=purchase.owner WHERE refunded IS NULL AND subject IS NOT NULL`).iterate()) {
+          save.run(receiptProof(subject, reference), reference);
+        }
+      }
+      const controlColumns = this.db.prepare("PRAGMA table_info(control)").all().map(({ name }) => name);
+      if (!controlColumns.includes("retired")) {
+        this.db.exec("ALTER TABLE control ADD COLUMN retired INTEGER NOT NULL DEFAULT 0");
+      }
+      if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device'").get()) {
+        // Keep the latest grant expiry for purchase recovery, then discard the old registration data.
+        this.db.exec(`PRAGMA secure_delete=ON;
+          UPDATE account SET grant_end=MAX(grant_end, COALESCE(
+            (SELECT MAX(grant_end) FROM device WHERE owner=account.id), 0
+          ));
+          DROP TABLE IF EXISTS challenge;
+          DROP TABLE IF EXISTS pairing;
+          DROP TABLE device;`);
+      }
+    });
   }
 
   transaction(fn) {
@@ -103,17 +125,16 @@ export class Entitlements {
   }
 
   collect(now) {
-    for (const table of ["pairing", "challenge", "session", "checkout_intent"]) {
+    for (const table of ["desktop_sign_in", "session", "checkout_intent"]) {
       this.db.prepare(`DELETE FROM ${table} WHERE expiry <= ?`).run(now);
     }
     this.db.prepare("DELETE FROM kofi_review WHERE received <= ?").run(now - 30 * DAY);
-    this.db.prepare("DELETE FROM device WHERE revoked IS NOT NULL AND grant_end <= ?").run(now);
     this.db.prepare(`DELETE FROM courtesy WHERE owner IN (SELECT id FROM account WHERE deleted IS NOT NULL AND deleted <= ?)`).run(now - 90 * DAY);
     this.db.prepare(`DELETE FROM trial_adjustment WHERE owner IN (SELECT id FROM account WHERE deleted IS NOT NULL AND deleted <= ?)`).run(now - 90 * DAY);
     this.db.prepare(`DELETE FROM redemption WHERE owner IN (SELECT id FROM account WHERE deleted IS NOT NULL AND deleted <= ?)`).run(now - 90 * DAY);
     this.db.prepare("UPDATE account SET subject=NULL, trial_start=NULL WHERE deleted IS NOT NULL AND deleted <= ?").run(now - 90 * DAY);
     this.db.exec(`DELETE FROM account WHERE subject IS NULL AND NOT EXISTS (SELECT 1 FROM purchase WHERE owner=account.id)
-      AND NOT EXISTS (SELECT 1 FROM device WHERE owner=account.id) AND NOT EXISTS (SELECT 1 FROM pairing WHERE owner=account.id)`);
+      AND NOT EXISTS (SELECT 1 FROM desktop_sign_in WHERE owner=account.id)`);
   }
 
   createSession(subject, emailKey) {
@@ -142,23 +163,17 @@ export class Entitlements {
     const account = this.db.prepare("SELECT id, trial_start AS trialStart FROM account WHERE id=? AND deleted IS NULL").get(id);
     if (!account) throw unavailable();
     const paid = !!this.db.prepare("SELECT 1 FROM purchase WHERE owner=? AND refunded IS NULL").get(id);
-    const devices = this.db.prepare(`SELECT id, label, grant_end AS grantEnd, revoked FROM device
-      WHERE owner=? AND (revoked IS NULL OR grant_end>?) ORDER BY label, id`).all(id, this.clock());
-    const adjustment = this.db.prepare("SELECT extra, deadline FROM trial_adjustment WHERE owner=?").get(id);
-    const courtesy = this.db.prepare("SELECT expiry FROM courtesy WHERE owner=? AND revoked IS NULL AND (expiry IS NULL OR expiry>?)").get(id, this.clock());
-    const trialEnd = account.trialStart === null ? null
-      : Math.max(account.trialStart + TRIAL + (adjustment?.extra ?? 0), adjustment?.deadline ?? 0);
+    const trialEnd = account.trialStart === null ? null : account.trialStart + TRIAL;
     const checkout = this.db.prepare(`SELECT offer.code, offer.amount, offer.checkout, offer.expiry FROM offer
       JOIN redemption ON redemption.code=offer.code WHERE redemption.owner=? AND offer.kind='discount'
         AND offer.disabled IS NULL AND (offer.expiry IS NULL OR offer.expiry>?) ORDER BY redemption.redeemed DESC LIMIT 1`).get(id, this.clock());
-    return { ...account, paid, courtesy, devices, trialEnd, checkout };
+    return { ...account, paid, trialEnd, checkout };
   }
 
   deleteAccount(owner) {
     this.transaction((now) => {
-      this.db.prepare("UPDATE account SET deleted=? WHERE id=?").run(now, owner);
-      this.db.prepare("UPDATE device SET revoked=COALESCE(revoked, ?), label='Retired device' WHERE owner=?").run(now, owner);
-      this.db.prepare("DELETE FROM pairing WHERE owner=?").run(owner);
+      this.db.prepare("UPDATE account SET deleted=?, renewal_epoch=? WHERE id=? AND deleted IS NULL").run(now, opaque(), owner);
+      this.db.prepare("DELETE FROM desktop_sign_in WHERE owner=?").run(owner);
       this.db.prepare("DELETE FROM session WHERE owner=?").run(owner);
       this.db.prepare("DELETE FROM checkout_intent WHERE owner=?").run(owner);
       this.collect(now);
@@ -174,7 +189,8 @@ export class Entitlements {
       if (prior || this.db.prepare("SELECT 1 FROM purchase WHERE owner=? AND refunded IS NULL").get(owner)) {
         throw new LicenceError(409, "purchase_conflict", "This order or account already has a purchase record.");
       }
-      this.db.prepare("INSERT INTO purchase VALUES (?, ?, NULL)").run(reference, owner);
+      const { subject } = this.db.prepare("SELECT subject FROM account WHERE id=?").get(owner);
+      this.db.prepare("INSERT INTO purchase (reference, owner, receipt_proof) VALUES (?, ?, ?)").run(reference, owner, receiptProof(subject, reference));
       this.db.prepare("DELETE FROM checkout_intent WHERE owner=?").run(owner);
       this.db.prepare("DELETE FROM kofi_review WHERE reference=?").run(reference);
     });
@@ -185,9 +201,7 @@ export class Entitlements {
     return this.transaction((now) => {
       const account = this.account(owner);
       if (account.paid) return;
-      if (this.db.prepare("SELECT hold FROM control WHERE id=1").get().hold > now) {
-        throw new LicenceError(503, "issuance_paused", "Checkout is temporarily paused during licence recovery.");
-      }
+      if (this.isRetired()) throw new LicenceError(409, "sales_closed", "Raqsh licence sales have ended.");
       this.db.prepare("DELETE FROM checkout_intent WHERE expiry<=?").run(now);
       const collision = this.db.prepare("SELECT owner FROM checkout_intent WHERE email_key=?").get(emailKey);
       if (collision && collision.owner !== owner) {
@@ -227,89 +241,60 @@ export class Entitlements {
   }
 
   refund(reference, owner) {
-    if (!this.db.prepare("UPDATE purchase SET refunded=COALESCE(refunded, ?) WHERE reference=? AND (? IS NULL OR owner=?)")
+    if (!this.db.prepare("UPDATE purchase SET refunded=COALESCE(refunded, ?), receipt_proof=NULL WHERE reference=? AND (? IS NULL OR owner=?)")
       .run(this.clock(), reference, owner ?? null, owner ?? null).changes) {
       throw new LicenceError(404, "purchase_missing", "The order reference was not found.");
     }
   }
 
-  recoverPurchase(owner, reference) {
+  recoverPurchase(owner, reference, { verifyReceipt = false } = {}) {
     if (!uuid(owner) || typeof reference !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(reference)) throw invalid();
-    return this.transaction((now) => {
+    this.transaction(() => {
       const target = this.account(owner);
-      const order = this.db.prepare(`SELECT purchase.owner, purchase.refunded, account.deleted
+      const { subject } = this.db.prepare("SELECT subject FROM account WHERE id=?").get(owner);
+      const order = this.db.prepare(`SELECT purchase.owner, purchase.refunded, purchase.receipt_proof, account.deleted
         FROM purchase JOIN account ON account.id=purchase.owner WHERE reference=?`).get(reference);
       if (order?.owner === owner && order.refunded === null) return;
-      if (!order || order.refunded !== null || order.deleted === null || target.paid) {
-        throw new LicenceError(409, "purchase_conflict", "Recovery requires an active order from a deleted account and an unpaid destination account.");
+      const expected = receiptProof(subject, reference);
+      const verified = !!order?.receipt_proof &&
+        timingSafeEqual(decode(order.receipt_proof, 32), decode(expected, 32));
+      if (!order || order.refunded !== null || order.deleted === null || target.paid || (verifyReceipt && !verified)) {
+        throw new LicenceError(409, "purchase_conflict", verifyReceipt
+          ? "This order could not be restored. Contact the support address on your Ko-fi receipt."
+          : "Recovery requires a verified order from a deleted account and an unpaid destination account.");
       }
-      const { expiry } = this.db.prepare("SELECT MAX(grant_end) AS expiry FROM device WHERE owner=?").get(order.owner);
-      if (expiry > now) {
-        throw new LicenceError(409, "device_hold", `The old account has grants through ${new Date(expiry * 1000).toISOString()}.`);
-      }
-      this.db.prepare("UPDATE purchase SET owner=? WHERE reference=?").run(owner, reference);
+      this.db.prepare("UPDATE purchase SET owner=?, receipt_proof=? WHERE reference=?").run(owner, expected, reference);
+      this.db.prepare("DELETE FROM checkout_intent WHERE owner=?").run(owner);
     });
   }
 
-  hold(until) {
-    if (!Number.isSafeInteger(until) || until < this.clock()) throw invalid();
-    this.db.prepare("UPDATE control SET hold=MAX(hold, ?) WHERE id=1").run(until);
-  }
-
-  holdAfterRestore() {
-    this.transaction((now) => {
-      this.hold(now + PAID_LEASE);
-      this.db.exec("DELETE FROM session; DELETE FROM pairing; DELETE FROM challenge; DELETE FROM checkout_intent;");
+  prepareRestore() {
+    this.transaction(() => {
+      this.db.exec("DELETE FROM session; DELETE FROM desktop_sign_in; DELETE FROM checkout_intent; UPDATE control SET hold=0 WHERE id=1;");
+      this.db.prepare("UPDATE account SET renewal_epoch=?").run(opaque());
     });
   }
 
-  extendTrial(owner, days) {
-    return this.transaction((now) => {
-      const account = this.account(owner);
-      if (account.trialEnd === null) {
-        const previous = this.db.prepare("SELECT extra FROM trial_adjustment WHERE owner=?").get(owner);
-        const extra = extendBy(previous?.extra ?? 0, days);
-        if (now + TRIAL + extra > MAX_DATE) throw invalid();
-        this.db.prepare(`INSERT INTO trial_adjustment VALUES (?, ?, NULL) ON CONFLICT(owner)
-          DO UPDATE SET extra=excluded.extra`).run(owner, extra);
-      } else {
-        const deadline = extendBy(Math.max(now, account.trialEnd), days);
-        this.db.prepare(`INSERT INTO trial_adjustment VALUES (?, 0, ?) ON CONFLICT(owner)
-          DO UPDATE SET deadline=excluded.deadline`).run(owner, deadline);
-      }
-    });
+  isRetired() {
+    return this.db.prepare("SELECT retired FROM control WHERE id=1").get().retired === 1;
   }
 
-  grantCourtesy(owner, days) {
-    if (days !== null) extendBy(0, days);
-    return this.transaction((now) => {
-      const account = this.account(owner);
-      const current = account.courtesy;
-      const expiry = days === null || (current && current.expiry === null) ? null : extendBy(Math.max(now, current?.expiry ?? 0), days);
-      this.db.prepare(`INSERT INTO courtesy VALUES (?, ?, NULL) ON CONFLICT(owner)
-        DO UPDATE SET expiry=excluded.expiry, revoked=NULL`).run(owner, expiry);
-    });
+  retire() {
+    this.db.prepare("UPDATE control SET retired=1 WHERE id=1").run();
   }
 
-  revokeCourtesy(owner) {
-    this.account(owner);
-    this.db.prepare("UPDATE courtesy SET revoked=COALESCE(revoked, ?) WHERE owner=?").run(this.clock(), owner);
+  offlineGrant(owner) {
+    if (!this.isRetired() || !this.account(owner).paid) throw unavailable();
+    return { sub: owner, kind: "offline", trialEnd: null, iat: this.clock(), exp: null };
   }
 
-  createOffer({ code, kind, amount, checkout, maxClaims, expiry }) {
+  createOffer({ code, amount, checkout, maxClaims, expiry }) {
     code = normalizeOffer(code);
-    if (!code || !["discount", "courtesy", "trial"].includes(kind)
+    if (!code || !Number.isSafeInteger(amount) || amount < 1 || amount > 99
       || (maxClaims !== null && (!Number.isSafeInteger(maxClaims) || maxClaims < 1 || maxClaims > 100_000))
       || (expiry !== null && (!Number.isSafeInteger(expiry) || expiry <= this.clock() || expiry > MAX_DATE))) throw invalid();
-    if (kind === "discount") {
-      if (!Number.isSafeInteger(amount) || amount < 1 || amount > 100) throw invalid();
-      checkout = koFiLink(checkout);
-    } else {
-      if (kind === "trial" || amount !== null) extendBy(0, amount);
-      checkout = null;
-    }
-    if (!this.db.prepare("INSERT OR IGNORE INTO offer (code,kind,amount,checkout,max_claims,expiry,created) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(code, kind, amount, checkout, maxClaims, expiry, this.clock()).changes) {
+    if (!this.db.prepare("INSERT OR IGNORE INTO offer (code,kind,amount,checkout,max_claims,expiry,created) VALUES (?,'discount',?,?,?,?,?)")
+      .run(code, amount, koFiLink(checkout), maxClaims, expiry, this.clock()).changes) {
       throw new LicenceError(409, "offer_exists", "That offer code already exists.");
     }
   }
@@ -326,12 +311,10 @@ export class Entitlements {
     if (!code) throw invalid();
     return this.transaction((now) => {
       this.account(owner);
-      const offer = this.db.prepare("SELECT * FROM offer WHERE code=? AND disabled IS NULL AND (expiry IS NULL OR expiry>?)").get(code, now);
+      const offer = this.db.prepare("SELECT * FROM offer WHERE code=? AND kind='discount' AND disabled IS NULL AND (expiry IS NULL OR expiry>?)").get(code, now);
       if (!offer) throw new LicenceError(404, "offer_missing", "This offer is unavailable.");
       if (this.db.prepare("SELECT 1 FROM redemption WHERE code=? AND owner=?").get(code, owner)) return offer.kind;
       if (offer.max_claims !== null && offer.total_claims >= offer.max_claims) throw new LicenceError(409, "offer_limit", "This offer has reached its claim limit.");
-      if (offer.kind === "trial") this.extendTrial(owner, offer.amount);
-      if (offer.kind === "courtesy") this.grantCourtesy(owner, offer.amount);
       this.db.prepare("INSERT INTO redemption VALUES (?, ?, ?)").run(code, owner, now);
       this.db.prepare("UPDATE offer SET total_claims=total_claims+1 WHERE code=?").run(code);
       return offer.kind;
@@ -361,139 +344,84 @@ export class Entitlements {
     const entry = uuid(id) ? this.db.prepare("SELECT id, deleted FROM account WHERE id=?").get(id) : undefined;
     const account = entry && (entry.deleted === null ? this.account(entry.id) : entry);
     const orders = entry ? this.db.prepare("SELECT reference, refunded FROM purchase WHERE owner=? ORDER BY reference LIMIT 30").all(entry.id) : [];
-    const offers = this.db.prepare("SELECT * FROM offer ORDER BY (code IS ?) DESC, created DESC, code LIMIT 100").all(normalizeOffer(key));
+    const offers = this.db.prepare("SELECT * FROM offer WHERE kind='discount' ORDER BY (code IS ?) DESC, created DESC, code LIMIT 100").all(normalizeOffer(key));
     const audit = this.db.prepare("SELECT action,target,reason,actor,timestamp FROM admin_action ORDER BY timestamp DESC, rowid DESC LIMIT 30").all();
     const paymentReview = this.db.prepare("SELECT * FROM kofi_review ORDER BY (reference IS ?) DESC, received DESC LIMIT 30").all(key ?? null);
-    const { hold } = this.db.prepare("SELECT hold FROM control WHERE id=1").get();
-    return { account, orders, offers, audit, paymentReview, hold, now: this.clock(), query: key };
+    return { account, orders, offers, audit, paymentReview, retired: this.isRetired(), query: key };
   }
 
-  createPairing(key) {
-    decode(key, 32);
+  createSignIn(secretHash) {
+    decode(secretHash, 32);
     return this.transaction((now) => {
       this.collect(now);
-      if (this.db.prepare("SELECT count(*) AS total FROM pairing").get().total >= 2000) {
+      if (this.db.prepare("SELECT count(*) AS total FROM desktop_sign_in").get().total >= 2000) {
         throw new LicenceError(429, "retry_later", "Try again in a few minutes.");
       }
       const id = opaque();
-      this.db.prepare("INSERT INTO pairing (id, key, expiry) VALUES (?, ?, ?)").run(id, key, now + ttl);
+      this.db.prepare("INSERT INTO desktop_sign_in (id, secret_hash, expiry) VALUES (?, ?, ?)").run(id, secretHash, now + ttl);
       return { id, code: digest(id).slice(0, 8), expiresAt: now + ttl };
     });
   }
 
-  pairing(id) {
+  signIn(id) {
     decode(id, 32);
-    const entry = this.db.prepare("SELECT * FROM pairing WHERE id=? AND expiry>?").get(id, this.clock());
+    const entry = this.db.prepare("SELECT * FROM desktop_sign_in WHERE id=? AND expiry>?").get(id, this.clock());
     if (!entry) throw gone();
     return entry;
   }
 
-  approvePairing(id, owner) {
+  approveSignIn(id, owner) {
     this.transaction(() => {
-      const pairing = this.pairing(id);
+      const flow = this.signIn(id);
       this.account(owner);
-      if (pairing.owner && pairing.owner !== owner) throw unavailable();
-      this.db.prepare("UPDATE pairing SET owner=? WHERE id=?").run(owner, id);
+      if (flow.owner && flow.owner !== owner) throw unavailable();
+      this.db.prepare("UPDATE desktop_sign_in SET owner=? WHERE id=?").run(owner, id);
     });
   }
 
-  finishPairing(id, proof) {
+  finishSignIn(id, secret, key) {
     return this.transaction((now) => {
       this.collect(now);
-      const entry = this.pairing(id);
-      verifyProof(entry.key, "activate", this.origin, id, id, proof);
+      const entry = this.signIn(id);
+      decode(secret, 32);
+      if (!timingSafeEqual(decode(entry.secret_hash, 32), decode(digest(secret), 32))) throw unavailable();
       if (!entry.owner) return null;
-      let device = this.db.prepare("SELECT * FROM device WHERE key=?").get(entry.key);
-      if (device && (device.owner !== entry.owner || device.revoked !== null)) throw unavailable();
-      if (entry.grant) {
-        const grant = JSON.parse(entry.grant);
-        if (device?.id !== grant.device) throw unavailable();
-        if (grant.kind === "paid") {
-          const account = this.account(entry.owner);
-          if (!account.paid && (!account.courtesy || (account.courtesy.expiry !== null && account.courtesy.expiry < grant.exp))) throw unavailable();
-        }
-        return grant;
-      }
-      if (!device) {
-        const { devices } = this.account(entry.owner);
-        if (devices.length >= DEVICES) {
-          const pending = devices.filter((item) => item.revoked !== null).map((item) => item.grantEnd);
-          throw new LicenceError(409, "device_limit", "All three device slots are occupied. Manage your devices in your account.",
-            pending.length ? { availableAt: Math.min(...pending) } : {});
-        }
-        const used = new Set(devices.map((item) => item.label));
-        const label = Array.from({ length: DEVICES }, (_, index) => `Device ${index + 1}`).find((name) => !used.has(name));
-        device = this.db.prepare("INSERT INTO device (id, owner, key, label) VALUES (?, ?, ?, ?) RETURNING *")
-          .get(randomUUID(), entry.owner, entry.key, label);
-      }
-      const grant = this.reserveGrant(device, now);
-      this.db.prepare("UPDATE pairing SET grant=? WHERE id=?").run(JSON.stringify(grant), id);
-      return grant;
+      const grant = this.reserveGrant(entry.owner, now);
+      const { epoch } = this.renewalAccount(entry.owner);
+      return { grant, renewal: `${entry.owner}.${renewalProof(key, this.origin, entry.owner, epoch).toString("base64url")}` };
     });
   }
 
-  activeDevice(id) {
-    if (!uuid(id)) throw invalid();
-    const device = this.db.prepare("SELECT * FROM device WHERE id=? AND revoked IS NULL").get(id);
-    if (!device) throw unavailable();
-    return device;
+  renewalAccount(owner) {
+    const row = this.db.prepare("SELECT renewal_epoch AS epoch FROM account WHERE id=? AND deleted IS NULL").get(owner);
+    if (!row) throw unavailable();
+    return row;
   }
 
-  challenge(id) {
+  renew(credential, key) {
+    if (typeof credential !== "string" || credential.length !== 80) throw invalid();
+    const [owner, proof] = credential.split(".");
+    if (!uuid(owner)) throw invalid();
+    const supplied = decode(proof, 32);
     return this.transaction((now) => {
-      this.activeDevice(id);
-      this.collect(now);
-      const open = this.db.prepare("SELECT count(*) AS total FROM challenge WHERE installation=?").get(id).total;
-      if (open >= 8) throw new LicenceError(429, "retry_later", "Too many pending renewal requests. Try again shortly.");
-      const nonce = opaque();
-      this.db.prepare("INSERT INTO challenge VALUES (?, ?, ?)").run(nonce, id, now + 90);
-      return nonce;
+      const { epoch } = this.renewalAccount(owner);
+      if (!timingSafeEqual(supplied, renewalProof(key, this.origin, owner, epoch))) throw unavailable();
+      return this.reserveGrant(owner, now);
     });
   }
 
-  renew(id, challenge, proof) {
-    decode(challenge, 32);
-    return this.transaction((now) => {
-      const device = this.activeDevice(id);
-      verifyProof(device.key, "renew", this.origin, id, challenge, proof);
-      if (!this.db.prepare("DELETE FROM challenge WHERE id=? AND installation=? AND expiry>?").run(challenge, id, now).changes) {
-        throw gone();
-      }
-      return this.reserveGrant(device, now);
-    });
-  }
-
-  reserveGrant(device, now) {
-    if (this.db.prepare("SELECT hold FROM control WHERE id=1").get().hold > now) {
-      throw new LicenceError(503, "issuance_paused", "Licence issuance is temporarily paused for recovery.");
-    }
-    const account = this.account(device.owner);
+  reserveGrant(owner, now) {
+    const account = this.account(owner);
     let trialEnd = account.trialEnd;
-    const licensed = account.paid || !!account.courtesy;
-    if (!licensed && trialEnd === null) {
+    if (!account.paid && trialEnd === null) {
       this.db.prepare("UPDATE account SET trial_start=? WHERE id=?").run(now, account.id);
-      trialEnd = this.account(device.owner).trialEnd;
+      trialEnd = now + TRIAL;
     }
-    const exp = licensed ? Math.min(now + PAID_LEASE, account.paid ? Infinity : (account.courtesy.expiry ?? Infinity))
-      : Math.min(now + TRIAL_LEASE, trialEnd);
-    if (exp <= now) throw new LicenceError(403, "trial_expired", "The trial has ended.");
-    this.db.prepare("UPDATE device SET grant_end=MAX(grant_end, ?) WHERE id=?").run(exp, device.id);
-    return { sub: account.id, device: device.id, cnf: digest(decode(device.key, 32)),
-      kind: licensed ? "paid" : "trial", trialEnd: licensed ? null : trialEnd, iat: now, exp };
-  }
-
-  nameDevice(owner, id, label) {
-    if (!uuid(id) || typeof label !== "string" || !label.trim() || label.length > 60 || /[\x00-\x1f\x7f]/u.test(label)) throw invalid();
-    if (!this.db.prepare("UPDATE device SET label=? WHERE id=? AND owner=? AND revoked IS NULL").run(label.trim(), id, owner).changes) throw unavailable();
-  }
-
-  revoke(owner, id) {
-    if (!uuid(id)) throw invalid();
-    return this.transaction((now) => {
-      const device = this.db.prepare("UPDATE device SET revoked=COALESCE(revoked, ?) WHERE id=? AND owner=? RETURNING grant_end").get(now, id, owner);
-      if (!device) throw unavailable();
-      this.db.prepare("DELETE FROM challenge WHERE installation=?").run(id);
-      return Math.max(now, device.grant_end);
-    });
+    if (!account.paid && trialEnd <= now) {
+      return { sub: owner, kind: "trial_ended", trialEnd, iat: now, exp: null };
+    }
+    const exp = account.paid ? now + PAID_LEASE : Math.min(now + TRIAL_LEASE, trialEnd);
+    this.db.prepare("UPDATE account SET grant_end=MAX(grant_end, ?) WHERE id=?").run(exp, owner);
+    return { sub: owner, kind: account.paid ? "paid" : "trial", trialEnd: account.paid ? null : trialEnd, iat: now, exp };
   }
 }

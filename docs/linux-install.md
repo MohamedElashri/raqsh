@@ -4,7 +4,7 @@ Raqsh’s user archive is for x86-64 Linux. The machine needs the system GTK 3 a
 
 ## Install for your user
 
-Save the installer and run it from the download directory as your regular user. It picks the user archive when the release includes one. For older releases, it extracts the DEB with `dpkg-deb` or the RPM with `rpm2archive` or `bsdtar`. [Download install.sh](https://melashri.net/raqsh/install.sh)
+Save the signed release installer when available and run it as your regular user with Minisign installed. It picks the user archive when the release includes one. For older releases, it extracts the DEB with `dpkg-deb` or the RPM with `rpm2archive` or `bsdtar`. [Installation and downloads](https://melashri.net/raqsh/#download)
 
 ```sh
 sh ./install.sh

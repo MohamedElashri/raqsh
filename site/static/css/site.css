@@ -273,6 +273,7 @@ section[id], h2[id], #install, #macos-first-launch { scroll-margin-top: 1.5rem; 
   grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
   gap: 1.25rem clamp(1.5rem, 4vw, 3rem);
 }
+.install-secondary > :only-child { grid-column: 1 / -1; }
 .terminal > p { max-width: 58ch; margin-block: .5rem 1rem; color: var(--muted); }
 .install-script { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin-top: 1rem; }
 .install-script p, .download-packages > p { color: var(--muted); }

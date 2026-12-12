@@ -34,12 +34,19 @@ pub enum LicenseStatus {
     },
     Expired,
     Licensed,
-    ActivationRequired,
+    OfflineLicensed,
+    SignInRequired,
+    ManagedExpired {
+        kind: managed::Kind,
+        trial_end: Option<u64>,
+        can_renew: bool,
+    },
     Managed {
         kind: managed::Kind,
         expires_at: u64,
         trial_end: Option<u64>,
         renew: bool,
+        can_renew: bool,
         refresh_after_seconds: u64,
     },
 }
@@ -263,11 +270,12 @@ impl Licensing {
             Ok(
                 LicenseStatus::Trial { .. }
                 | LicenseStatus::Licensed
+                | LicenseStatus::OfflineLicensed
                 | LicenseStatus::Managed { .. },
             ) => Ok(()),
             Ok(LicenseStatus::Expired) => Err(EDIT_LOCKED.into()),
-            Ok(LicenseStatus::ActivationRequired) => {
-                Err("Activate or renew Raqsh in Settings → About to edit.".into())
+            Ok(LicenseStatus::SignInRequired | LicenseStatus::ManagedExpired { .. }) => {
+                Err("Sign in or renew your licence in Settings → About to edit.".into())
             }
             Err(error) => Err(format!("Editing is locked. {error}")),
         };
@@ -282,7 +290,7 @@ impl Licensing {
 
     fn install(&mut self, key: &str) -> Reply<LicenseStatus> {
         if matches!(self.access, Access::Managed(_)) {
-            return Err("Activate this release through your Raqsh account.".into());
+            return Err("Sign in through your Raqsh account or install an offline licence.".into());
         }
         verify_key(key, &configured_key()?)?;
         fs::create_dir_all(&self.library)

@@ -1,0 +1,51 @@
+name: Publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the verified draft release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-publishing
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-publishing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify repository release protections
+        env:
+          GH_TOKEN: ${{ secrets.RAQSH_RELEASE_POLICY_READ_TOKEN }}
+        run: |
+          : "${GH_TOKEN:?Configure a repository policy read token in release-publishing}"
+          bash scripts/verify-release-policy.sh
+      - name: Install release verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+      - name: Verify and publish the approved draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$GITHUB_REF_PROTECTED" = true
+          RELEASE_COMMIT=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          git merge-base --is-ancestor "$RELEASE_COMMIT" "$GITHUB_SHA"
+          export RELEASE_COMMIT
+          bash scripts/stage-release.sh publish

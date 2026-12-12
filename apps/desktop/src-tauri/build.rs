@@ -8,6 +8,8 @@ fn main() {
             "begin_managed_licence",
             "complete_managed_licence",
             "renew_managed_licence",
+            "sign_out_managed_licence",
+            "install_managed_offline_licence",
             "open_licence_account",
             "list_projects",
             "choose_project",

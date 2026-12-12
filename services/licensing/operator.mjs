@@ -22,9 +22,10 @@ try {
       if (command === "purchase" && args.length === 2) ledger.recordPurchase(...args);
       else if (command === "recover-purchase" && args.length === 2) ledger.recoverPurchase(...args);
       else if (command === "refund" && args.length === 1) ledger.refund(args[0]);
-      else if (command === "hold-after-restore" && args.length === 0) ledger.holdAfterRestore();
+      else if (command === "prepare-restored-ledger" && args.length === 0) ledger.prepareRestore();
+      else if (command === "retire-licence-service" && args.length === 0) ledger.retire();
       else if (command === "backup" && args.length === 1) await withSnapshot(ledger.db, (path) => copyFile(path, args[0], constants.COPYFILE_EXCL));
-      else throw new Error("Use public-key, purchase <account> <order>, recover-purchase <account> <order>, refund <order>, backup <path>, verify-backup <path> or hold-after-restore.");
+      else throw new Error("Use public-key, purchase <account> <order>, recover-purchase <account> <order>, refund <order>, backup <path>, verify-backup <path>, prepare-restored-ledger or retire-licence-service.");
     } finally { ledger.db.close(); }
   }
 } catch (error) {

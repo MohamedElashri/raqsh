@@ -1,20 +1,32 @@
 +++
-title = "Raqsh End User Licence Agreement"
-description = "Find the licence terms that apply to your Raqsh release."
+title = "End User Licence Agreement"
+description = "Raqsh’s individual licence terms and a guide to the terms that apply to earlier releases."
 +++
 
-Raqsh is provided by Mohamed Elashri. See **Settings → About** for the licence terms bundled with your release.
+Mohamed Elashri provides Raqsh. Your release shows its terms in **Settings → About**.
 
-## Source and noncommercial releases
+## Managed releases · Version 1
 
-The public source and noncommercial releases are free for personal use and other uses permitted by the PolyForm Noncommercial License 1.0.0. [Read the public licence](https://polyformproject.org/licenses/noncommercial/1.0.0).
+These terms apply to releases that include **Raqsh trial and licence terms**.
 
-## Managed trial and individual licence
+### Trial and purchase
 
-The managed release carries its own terms for personal and work use. The full 28-day trial starts at the first online activation. The one-time individual licence covers one person on up to three registered devices, including work computers. The same installer serves the trial and paid licence.
+You may use Raqsh for personal and work projects during a free 28-day trial. The trial starts when you first sign in from the app. No payment is required to start. After the trial, an individual licence is required to keep editing. The standard price is $10 USD, paid once through Ko-fi. Your boards remain available to open and export when editing access ends.
 
-See [Trial and pricing](../#licensing) for availability and the approved terms. [Activation and purchase](../#licence-setup) explains how to start checkout from your licence account and receive your licence after payment.
+### One licence per person
 
-## Third-party software and your rights
+Your individual licence lets you use Raqsh for personal and work projects on all your computers, including work computers. Keep your licence and sign-in for your own use. Each person needs their own licence. This is based on trust and requires no device registration.
 
-Bundled third-party components remain subject to their own licences. See the notices in **Settings → About**. The warranty and liability terms of the applicable licence apply subject to your mandatory rights under applicable law.
+### Online and offline use
+
+Use the same account on each computer. Raqsh goes online to sign in and refresh editing access. You can edit offline for up to seven days at a time during the trial, through its deadline, and up to 30 days at a time with a paid licence. If Raqsh retires the licence service, paid users can download an offline licence to keep editing in compatible releases.
+
+### Your work and your rights
+
+You retain the rights you have in your boards. Third-party software comes with its own licences, listed in **Settings → About**. Raqsh is provided as is to the extent allowed by law. Your mandatory consumer rights still apply.
+
+For order help, contact the support address on your Ko-fi receipt. [Trial and pricing](../#licensing) · [Privacy](../privacy/)
+
+## Source and earlier releases
+
+The public source and noncommercial releases use the PolyForm Noncommercial License 1.0.0. If your release includes a separate agreement, use the terms supplied with it. [Read the PolyForm licence](https://polyformproject.org/licenses/noncommercial/1.0.0).

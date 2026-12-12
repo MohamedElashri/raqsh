@@ -13,7 +13,7 @@ const real = signer(origin, createPrivateKey(readFileSync(join(directory, "signe
 const shorter = join(directory, "lease-seconds");
 const issuer = {
   issue(grant) {
-    if (!existsSync(shorter)) return real.issue(grant);
+    if (grant.exp === null || !existsSync(shorter)) return real.issue(grant);
     const seconds = Number(readFileSync(shorter, "utf8"));
     return real.issue({ ...grant, exp: Math.min(grant.exp, grant.iat + seconds) });
   },
@@ -28,7 +28,7 @@ const auth = {
     return "disposable-test-identity";
   },
 };
-const server = service({ origin, ledger, issuer, auth });
+const server = service({ origin, ledger, issuer, renewalKey: Buffer.alloc(32, 7), auth });
 server.prependListener("request", (request) => {
   const path = new URL(request.url, origin).pathname;
   if (!path.startsWith("/v1/")) return;

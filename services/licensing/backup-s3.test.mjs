@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { S3Client } from "@aws-sdk/client-s3";
 import { backupConfig, uploadSnapshot } from "./backup-s3.mjs";
-import { PAID_LEASE } from "./protocol.mjs";
+import { digest, opaque } from "./protocol.mjs";
 import { verifySnapshot } from "./snapshot.mjs";
 import { Entitlements } from "./store.mjs";
 
@@ -34,7 +34,7 @@ test("S3 backup rejects missing and malformed deployment settings", () => {
   }
 });
 
-test("S3 transport uploads a verified WAL snapshot and it can be restored with a device hold", async (t) => {
+test("S3 transport uploads a verified WAL snapshot and it can be restored with immediate paid sign-in", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "raqsh-s3-test-"));
   const config = backupConfig({ ...settings, RAQSH_LICENCE_DB: join(root, "ledger.sqlite") });
   let now = time;
@@ -42,13 +42,11 @@ test("S3 transport uploads a verified WAL snapshot and it can be restored with a
   const originalSession = ledger.createSession("test-account");
   const owner = ledger.session(originalSession).owner;
   ledger.recordPurchase(owner, "backup-order");
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const key = publicKey.export({ format: "jwk" }).x;
-  const pairing = ledger.createPairing(key);
-  ledger.approvePairing(pairing.id, owner);
-  const proof = sign(null, Buffer.from(`Raqsh licence proof v1\n${origin}\nactivate\n${pairing.id}\n${pairing.id}`), privateKey).toString("base64url");
-  const grant = ledger.finishPairing(pairing.id, proof);
-  const nonce = ledger.challenge(grant.device);
+  const key = Buffer.alloc(32, 7);
+  const secret = opaque();
+  const flow = ledger.createSignIn(digest(secret));
+  ledger.approveSignIn(flow.id, owner);
+  const { grant, renewal } = ledger.finishSignIn(flow.id, secret, key);
 
   let answer = "ok";
   const received = [];
@@ -91,27 +89,28 @@ test("S3 transport uploads a verified WAL snapshot and it can be restored with a
   assert.equal(headers["x-amz-meta-sha256"], createHash("sha256").update(body).digest("hex"));
   assert.equal(headers["content-length"], String(body.length));
   assert.ok(!body.includes(ledger.session(originalSession).csrf));
-  assert.ok(!body.includes(nonce));
-  assert.ok(ledger.pairing(pairing.id));
+  assert.ok(!body.includes(digest(secret)));
+  assert.ok(!body.includes(renewal));
+  assert.ok(ledger.signIn(flow.id));
   const restoredPath = join(root, "restore.sqlite");
   writeFileSync(restoredPath, body);
   verifySnapshot(restoredPath);
   const restored = new Entitlements(restoredPath, origin, () => now);
   try {
-    for (const table of ["session", "pairing", "challenge"]) {
+    for (const table of ["session", "desktop_sign_in"]) {
       assert.equal(restored.db.prepare(`SELECT count(*) AS total FROM ${table}`).get().total, 0);
     }
     assert.equal(restored.account(owner).paid, true);
-    assert.equal(restored.account(owner).devices[0].grantEnd, grant.exp);
-    restored.holdAfterRestore();
-    const renew = () => {
-      const challenge = restored.challenge(grant.device);
-      const message = Buffer.from(`Raqsh licence proof v1\n${origin}\nrenew\n${grant.device}\n${challenge}`);
-      return restored.renew(grant.device, challenge, sign(null, message, privateKey).toString("base64url"));
-    };
-    assert.throws(renew, { code: "issuance_paused" });
-    now += PAID_LEASE;
-    assert.equal(renew().sub, owner);
+    assert.equal(restored.db.prepare("SELECT grant_end FROM account WHERE id=?").get(owner).grant_end, grant.exp);
+    restored.prepareRestore();
+    assert.throws(() => restored.renew(renewal, key), { code: "account_sign_in_required" });
+    const newSecret = opaque();
+    const next = restored.createSignIn(digest(newSecret));
+    restored.approveSignIn(next.id, owner);
+    const signedIn = restored.finishSignIn(next.id, newSecret, key);
+    assert.equal(signedIn.grant.sub, owner);
+    assert.notEqual(signedIn.renewal, renewal);
+    assert.equal(restored.renew(signedIn.renewal, key).kind, "paid");
   } finally { restored.db.close(); }
   writeFileSync(join(root, "broken.sqlite"), Buffer.from("not a ledger"));
   assert.throws(() => verifySnapshot(join(root, "broken.sqlite")));

@@ -1,10 +1,8 @@
-mod device_key;
-
 use super::{LicenseStatus, SECONDS_PER_DAY, read_bounded, unix_seconds};
 use crate::commands::{Desktop, Reply, open_web_link, write_local_file};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use board_domain::Id;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,7 +17,8 @@ use tokio::sync::Mutex;
 const CACHE: &str = "licence-grant.json";
 const TOKEN_LIMIT: usize = 4096;
 const CLOCK_TOLERANCE: u64 = 120;
-const AUDIENCE: &str = "raqsh.desktop.v2";
+const AUDIENCE: &str = "raqsh.desktop.v3";
+const LEGACY_AUDIENCE: &str = "raqsh.desktop.v2";
 
 #[derive(Deserialize)]
 struct Config {
@@ -37,6 +36,9 @@ fn config() -> Reply<Config> {
 pub enum Kind {
     Trial,
     Paid,
+    #[serde(rename = "trial_ended")]
+    TrialEnded,
+    Offline,
 }
 
 impl Kind {
@@ -44,6 +46,7 @@ impl Kind {
         (match self {
             Self::Trial => 7,
             Self::Paid => 30,
+            Self::TrialEnded | Self::Offline => 0,
         }) * SECONDS_PER_DAY
     }
 
@@ -51,6 +54,7 @@ impl Kind {
         (match self {
             Self::Trial => 2,
             Self::Paid => 7,
+            Self::TrialEnded | Self::Offline => 0,
         }) * SECONDS_PER_DAY
     }
 }
@@ -70,12 +74,14 @@ struct Grant {
     iss: String,
     aud: String,
     sub: Id,
-    device: Id,
-    cnf: String,
+    #[serde(rename = "device")]
+    legacy_device: Option<Id>,
+    #[serde(rename = "cnf")]
+    legacy_binding: Option<String>,
     kind: Kind,
     trial_end: Option<u64>,
     iat: u64,
-    exp: u64,
+    exp: Option<u64>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -86,7 +92,7 @@ fn decoded<const N: usize>(value: &str) -> Option<[u8; N]> {
     BASE64.decode(value).ok()?.try_into().ok()
 }
 
-fn verify(token: &str, cfg: &Config, device: &SigningKey) -> Option<Grant> {
+fn verify(token: &str, cfg: &Config) -> Option<Grant> {
     if token.len() > TOKEN_LIMIT {
         return None;
     }
@@ -108,15 +114,41 @@ fn verify(token: &str, cfg: &Config, device: &SigningKey) -> Option<Grant> {
     )
     .ok()?;
     let grant: Grant = serde_json::from_slice(&BASE64.decode(payload).ok()?).ok()?;
-    if grant.v != 2 || grant.iss != cfg.origin || grant.aud != AUDIENCE
-        || grant.sub.is_nil() || grant.device.is_nil() || grant.cnf != digest(device.verifying_key().as_bytes())
-        || grant.exp <= grant.iat || grant.exp - grant.iat > grant.kind.duration()
-        || grant.exp > 4_102_444_800 // Keep timestamps representable through 2099.
-        || match (grant.kind, grant.trial_end) {
-            (Kind::Trial, Some(end)) => end < grant.exp || end > 4_102_444_800,
-            (Kind::Paid, None) => false,
-            _ => true,
+    let supported = match grant.v {
+        3 => {
+            grant.aud == AUDIENCE && grant.legacy_device.is_none() && grant.legacy_binding.is_none()
         }
+        // Keep verified grants from the earlier managed prototype until their original expiry.
+        2 => {
+            grant.aud == LEGACY_AUDIENCE
+                && grant.legacy_device.is_some_and(|id| !id.is_nil())
+                && grant
+                    .legacy_binding
+                    .as_deref()
+                    .is_some_and(|value| decoded::<32>(value).is_some())
+        }
+        _ => false,
+    };
+    const MAX_DATE: u64 = 4_102_444_800;
+    let valid_period = match (grant.kind, grant.exp, grant.trial_end) {
+        (Kind::Paid, Some(exp), None) => {
+            exp > grant.iat && exp - grant.iat <= Kind::Paid.duration() && exp <= MAX_DATE
+        }
+        (Kind::Trial, Some(exp), Some(end)) => {
+            exp > grant.iat
+                && exp - grant.iat <= Kind::Trial.duration()
+                && exp <= end
+                && end <= MAX_DATE
+        }
+        (Kind::TrialEnded, None, Some(end)) => grant.v == 3 && end <= grant.iat,
+        (Kind::Offline, None, None) => grant.v == 3,
+        _ => false,
+    };
+    if !supported
+        || !valid_period
+        || grant.iss != cfg.origin
+        || grant.sub.is_nil()
+        || grant.iat > MAX_DATE
     {
         return None;
     }
@@ -127,7 +159,15 @@ fn verify(token: &str, cfg: &Config, device: &SigningKey) -> Option<Grant> {
 #[serde(deny_unknown_fields)]
 struct Cached {
     token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renewal: Option<String>,
     observed: u64,
+}
+
+fn matches_account(renewal: &str, owner: Id) -> bool {
+    renewal
+        .split_once('.')
+        .is_some_and(|(id, proof)| id == owner.to_string() && decoded::<32>(proof).is_some())
 }
 
 struct Lease {
@@ -158,6 +198,18 @@ impl Lease {
     }
 
     fn status(&mut self, path: &Path) -> Reply<LicenseStatus> {
+        let can_renew = self.cached.renewal.is_some();
+        let Some(exp) = self.grant.exp else {
+            return match self.grant.kind {
+                Kind::Offline => Ok(LicenseStatus::OfflineLicensed),
+                Kind::TrialEnded => Ok(LicenseStatus::ManagedExpired {
+                    kind: Kind::Trial,
+                    trial_end: self.grant.trial_end,
+                    can_renew,
+                }),
+                _ => Err("Invalid licence period.".into()),
+            };
+        };
         let wall = unix_seconds()?;
         if wall.saturating_add(CLOCK_TOLERANCE) < self.cached.observed {
             self.clock_error = true;
@@ -177,22 +229,21 @@ impl Lease {
         }
         let now = wall.max(monotonic).max(self.cached.observed);
         self.cached.observed = now;
-        let remaining = self.grant.exp.saturating_sub(now);
-        if self.persisted < self.grant.exp
-            && (remaining == 0 || now / 3600 != self.persisted / 3600)
-        {
+        let remaining = exp.saturating_sub(now);
+        if self.persisted < exp && (remaining == 0 || now / 3600 != self.persisted / 3600) {
             self.persist(path)?;
             self.persisted = now;
         }
         if remaining == 0 {
-            return Ok(LicenseStatus::ActivationRequired);
+            return Ok(LicenseStatus::ManagedExpired {
+                kind: self.grant.kind,
+                trial_end: self.grant.trial_end,
+                can_renew,
+            });
         }
         let window = self.grant.kind.renewal_window();
-        let renew = remaining <= window
-            && !self
-                .grant
-                .trial_end
-                .is_some_and(|end| end == self.grant.exp);
+        let renew =
+            can_renew && remaining <= window && !self.grant.trial_end.is_some_and(|end| end == exp);
         let refresh_after_seconds = if remaining > window {
             remaining - window
         } else {
@@ -200,9 +251,10 @@ impl Lease {
         };
         Ok(LicenseStatus::Managed {
             kind: self.grant.kind,
-            expires_at: self.grant.exp,
+            expires_at: exp,
             trial_end: self.grant.trial_end,
             renew,
+            can_renew,
             refresh_after_seconds,
         })
     }
@@ -210,7 +262,6 @@ impl Lease {
 
 pub(crate) struct State {
     library: PathBuf,
-    key: Option<SigningKey>,
     lease: Option<Lease>,
     error: Option<String>,
 }
@@ -219,7 +270,6 @@ impl State {
     pub(crate) fn open(library: &Path) -> Self {
         let mut state = Self {
             library: library.to_owned(),
-            key: None,
             lease: None,
             error: None,
         };
@@ -230,28 +280,25 @@ impl State {
     }
 
     fn restore(&mut self) -> Reply<()> {
-        let Some(json) = read_bounded(&self.library.join(CACHE), TOKEN_LIMIT + 128)
+        let Some(json) = read_bounded(&self.library.join(CACHE), TOKEN_LIMIT + 256)
             .map_err(|_| "Could not read the stored licence grant.")?
         else {
             return Ok(());
         };
         let cfg = config()?;
         let cached: Cached = serde_json::from_str(&json)
-            .map_err(|_| "The licence cache is damaged. Activate again.")?;
-        let key = self
-            .key(&cfg, false)?
-            .ok_or("The installation key is unavailable. Activate again.")?;
-        let grant = verify(&cached.token, &cfg, &key)
-            .ok_or("The stored licence grant could not be verified. Activate again.")?;
+            .map_err(|_| "The licence cache is damaged. Sign in again.")?;
+        let grant = verify(&cached.token, &cfg)
+            .ok_or("The stored licence grant could not be verified. Sign in again.")?;
+        if cached
+            .renewal
+            .as_ref()
+            .is_some_and(|renewal| !matches_account(renewal, grant.sub))
+        {
+            return Err("The stored licence account could not be verified. Sign in again.".into());
+        }
         self.lease = Some(Lease::new(grant, cached));
         Ok(())
-    }
-
-    fn key(&mut self, cfg: &Config, create: bool) -> Reply<Option<SigningKey>> {
-        if self.key.is_none() {
-            self.key = device_key::load(&self.library, &digest(cfg.origin.as_bytes()), create)?;
-        }
-        Ok(self.key.clone())
     }
 
     pub(crate) fn status(&mut self) -> Reply<LicenseStatus> {
@@ -260,60 +307,88 @@ impl State {
         }
         match self.lease.as_mut() {
             Some(lease) => lease.status(&self.library.join(CACHE)),
-            None => Ok(LicenseStatus::ActivationRequired),
+            None => Ok(LicenseStatus::SignInRequired),
         }
     }
 
-    fn install(&mut self, token: String) -> Reply<LicenseStatus> {
+    fn install(&mut self, token: String, renewal: String) -> Reply<LicenseStatus> {
         let cfg = config()?;
-        let key = self
-            .key(&cfg, false)?
-            .ok_or("The installation key is unavailable.")?;
-        let grant = verify(&token, &cfg, &key)
-            .ok_or("The returned licence grant could not be verified.")?;
+        let grant = verify(&token, &cfg)
+            .filter(|grant| {
+                grant.v == 3 && grant.kind != Kind::Offline && matches_account(&renewal, grant.sub)
+            })
+            .ok_or("The returned licence could not be verified for this account.")?;
         let now = unix_seconds()?;
-        if now.abs_diff(grant.iat) > CLOCK_TOLERANCE || now >= grant.exp {
+        if now.abs_diff(grant.iat) > CLOCK_TOLERANCE || grant.exp.is_some_and(|exp| now >= exp) {
             return Err(
-                "Correct your computer's clock before activating or renewing Raqsh.".into(),
+                "Correct your computer's clock before signing in or renewing Raqsh.".into(),
             );
         }
-        let lease = Lease::new(
+        self.save(
             grant,
             Cached {
                 token,
+                renewal: Some(renewal),
                 observed: now,
             },
-        );
+        )
+    }
+
+    fn install_offline(&mut self, token: String) -> Reply<LicenseStatus> {
+        let cfg = config()?;
+        let token = token.trim().to_owned();
+        let grant = verify(&token, &cfg)
+            .filter(|grant| grant.kind == Kind::Offline)
+            .ok_or("This is not a valid Raqsh offline licence.")?;
+        let observed = grant.iat;
+        self.save(
+            grant,
+            Cached {
+                token,
+                renewal: None,
+                observed,
+            },
+        )
+    }
+
+    fn save(&mut self, grant: Grant, cached: Cached) -> Reply<LicenseStatus> {
+        let lease = Lease::new(grant, cached);
         lease.persist(&self.library.join(CACHE))?;
         self.lease = Some(lease);
         self.error = None;
         self.status()
     }
 
-    fn invalidate(&mut self) -> Reply<()> {
+    fn invalidate(&mut self) -> Reply<LicenseStatus> {
+        match fs::remove_file(self.library.join(CACHE)) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("Could not remove the saved licence from this app.".into()),
+        }
         self.lease = None;
         self.error = None;
-        match fs::remove_file(self.library.join(CACHE)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err("Could not remove the revoked licence from this device.".into()),
-        }
+        Ok(LicenseStatus::SignInRequired)
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Network {
     client: OnceLock<reqwest::Client>,
-    pairing: Mutex<Option<Pairing>>,
+    sign_in: Mutex<Option<PendingSignIn>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Pairing {
+struct SignInReply {
     id: String,
     code: String,
     expires_at: u64,
     url: String,
+}
+
+struct PendingSignIn {
+    flow: SignInReply,
+    secret: String,
 }
 
 #[derive(Serialize)]
@@ -329,8 +404,9 @@ struct GrantReply {
 }
 
 #[derive(Deserialize)]
-struct Challenge {
-    nonce: String,
+struct SignInGrant {
+    grant: String,
+    renewal: String,
 }
 
 struct RemoteError {
@@ -391,7 +467,7 @@ impl Network {
                 .unwrap_or("The licence service could not complete the request.");
             return Err(RemoteError {
                 message: message.into(),
-                inactive: code == "installation_inactive",
+                inactive: code == "account_sign_in_required",
             });
         }
         serde_json::from_slice(&bytes)
@@ -400,48 +476,35 @@ impl Network {
     }
 }
 
-fn proof(key: &SigningKey, origin: &str, purpose: &str, id: &str, nonce: &str) -> String {
-    let message = format!("Raqsh licence proof v1\n{origin}\n{purpose}\n{id}\n{nonce}");
-    BASE64.encode(key.sign(message.as_bytes()).to_bytes())
-}
-
 #[tauri::command]
-pub async fn begin_managed_licence(
-    state: TauriState<'_, Desktop>,
-    network: TauriState<'_, Network>,
-) -> Reply<ApprovalCode> {
+pub async fn begin_managed_licence(network: TauriState<'_, Network>) -> Reply<ApprovalCode> {
     let cfg = config()?;
-    let mut pending = network.pairing.lock().await;
-    let key = state
-        .licence(|licensing| {
-            licensing
-                .managed()?
-                .key(&config()?, true)?
-                .ok_or("Could not create an installation key.".into())
-        })
-        .await?;
-    let pairing: Pairing = network
+    let mut pending = network.sign_in.lock().await;
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| "Could not start licence sign-in.")?;
+    let secret = BASE64.encode(bytes);
+    let flow: SignInReply = network
         .post(
             &cfg,
-            "/v1/pairings",
-            serde_json::json!({ "key": BASE64.encode(key.verifying_key().as_bytes()) }),
+            "/v1/sign-ins",
+            serde_json::json!({ "secretHash": digest(secret.as_bytes()) }),
         )
         .await
         .map_err(|error| error.message)?
-        .ok_or("The licence service returned no activation request.")?;
-    if decoded::<32>(&pairing.id).is_none()
-        || pairing.url != format!("{}/activate?id={}", cfg.origin, pairing.id)
-        || pairing.code != digest(pairing.id.as_bytes())[..8]
-        || pairing.expires_at <= unix_seconds()?
+        .ok_or("The licence service returned no sign-in request.")?;
+    if decoded::<32>(&flow.id).is_none()
+        || flow.url != format!("{}/desktop/sign-in?id={}", cfg.origin, flow.id)
+        || flow.code != digest(flow.id.as_bytes())[..8]
+        || flow.expires_at <= unix_seconds()?
     {
-        return Err("The licence service returned an invalid activation link.".into());
+        return Err("The licence service returned an invalid sign-in link.".into());
     }
-    open_web_link(pairing.url.clone()).await?;
+    open_web_link(flow.url.clone()).await?;
     let approval = ApprovalCode {
-        code: pairing.code.clone(),
-        expires_at: pairing.expires_at,
+        code: flow.code.clone(),
+        expires_at: flow.expires_at,
     };
-    *pending = Some(pairing);
+    *pending = Some(PendingSignIn { flow, secret });
     Ok(approval)
 }
 
@@ -451,28 +514,29 @@ pub async fn complete_managed_licence(
     network: TauriState<'_, Network>,
 ) -> Reply<Option<LicenseStatus>> {
     let cfg = config()?;
-    let mut pending = network.pairing.lock().await;
-    let pairing = pending.as_ref().ok_or("Start licence activation first.")?;
-    if pairing.expires_at <= unix_seconds()? {
+    let mut pending = network.sign_in.lock().await;
+    let sign_in = pending.as_ref().ok_or("Start licence sign-in first.")?;
+    if sign_in.flow.expires_at <= unix_seconds()? {
         *pending = None;
-        return Err("The activation request expired. Start again.".into());
+        return Err("The sign-in request expired. Start again.".into());
     }
-    let key = state
-        .licence(|licensing| {
-            licensing
-                .managed()?
-                .key(&config()?, false)?
-                .ok_or("The installation key is unavailable.".into())
-        })
-        .await?;
-    let response: Option<GrantReply> = network.post(&cfg, "/v1/pairings/complete", serde_json::json!({
-        "id": pairing.id, "proof": proof(&key, &cfg.origin, "activate", &pairing.id, &pairing.id)
-    })).await.map_err(|error| error.message)?;
+    let response: Option<SignInGrant> = network
+        .post(
+            &cfg,
+            "/v1/sign-ins/complete",
+            serde_json::json!({ "id": sign_in.flow.id, "secret": sign_in.secret }),
+        )
+        .await
+        .map_err(|error| error.message)?;
     let Some(response) = response else {
         return Ok(None);
     };
     let status = state
-        .licence(move |licensing| licensing.managed()?.install(response.grant))
+        .licence(move |licensing| {
+            licensing
+                .managed()?
+                .install(response.grant, response.renewal)
+        })
         .await?;
     *pending = None;
     Ok(Some(status))
@@ -482,75 +546,72 @@ pub async fn complete_managed_licence(
 pub async fn renew_managed_licence(
     state: TauriState<'_, Desktop>,
     network: TauriState<'_, Network>,
-    if_registered: Option<bool>,
+    if_signed_in: Option<bool>,
 ) -> Reply<LicenseStatus> {
     let cfg = config()?;
-    let _pending = network.pairing.lock().await;
-    let registered = state
-        .licence(move |licensing| {
-            let managed = licensing.managed()?;
-            let Some(lease) = managed.lease.as_ref() else {
-                return if if_registered == Some(true) {
-                    Ok(None)
-                } else {
-                    Err("Activate this installation first.".into())
-                };
-            };
-            let device = lease.grant.device.to_string();
-            let key = managed
-                .key(&config()?, false)?
-                .ok_or("The installation key is unavailable.")?;
-            Ok(Some((device, key)))
+    let _pending = network.sign_in.lock().await;
+    let renewal = state
+        .licence(|licensing| {
+            Ok(licensing
+                .managed()?
+                .lease
+                .as_ref()
+                .and_then(|lease| lease.cached.renewal.clone()))
         })
         .await?;
-    let Some((device, key)) = registered else {
-        return Ok(LicenseStatus::ActivationRequired);
+    let Some(renewal) = renewal else {
+        return if if_signed_in == Some(true) {
+            state
+                .licence(|licensing| licensing.managed()?.status())
+                .await
+        } else {
+            Err("Sign in to your Raqsh account to renew.".into())
+        };
     };
-    let result = async {
-        let challenge: Challenge = network
-            .post(
-                &cfg,
-                "/v1/challenges",
-                serde_json::json!({ "device": device }),
-            )
-            .await?
-            .ok_or_else(|| RemoteError {
-                message: "Missing licence renewal challenge.".into(),
-                inactive: false,
-            })?;
-        if decoded::<32>(&challenge.nonce).is_none() {
-            return Err(RemoteError {
-                message: "Invalid licence renewal challenge.".into(),
-                inactive: false,
-            });
-        }
-        network
-            .post::<GrantReply>(
-                &cfg,
-                "/v1/renew",
-                serde_json::json!({ "device": device, "nonce": challenge.nonce,
-            "proof": proof(&key, &cfg.origin, "renew", &device, &challenge.nonce) }),
-            )
-            .await
-    }
-    .await;
-    match result {
+    match network
+        .post::<GrantReply>(&cfg, "/v1/renew", serde_json::json!({ "renewal": renewal }))
+        .await
+    {
         Ok(Some(reply)) => {
             state
-                .licence(move |licensing| licensing.managed()?.install(reply.grant))
+                .licence(move |licensing| licensing.managed()?.install(reply.grant, renewal))
                 .await
         }
         Ok(None) => Err("Missing renewed licence grant.".into()),
         Err(error) if error.inactive => {
             state
-                .licence(|licensing| {
-                    licensing.managed()?.invalidate()?;
-                    Ok(LicenseStatus::ActivationRequired)
-                })
+                .licence(|licensing| licensing.managed()?.invalidate())
                 .await
         }
         Err(error) => Err(error.message),
     }
+}
+
+#[tauri::command]
+pub async fn sign_out_managed_licence(
+    state: TauriState<'_, Desktop>,
+    network: TauriState<'_, Network>,
+) -> Reply<LicenseStatus> {
+    config()?;
+    let mut pending = network.sign_in.lock().await;
+    *pending = None;
+    state
+        .licence(|licensing| licensing.managed()?.invalidate())
+        .await
+}
+
+#[tauri::command]
+pub async fn install_managed_offline_licence(
+    state: TauriState<'_, Desktop>,
+    network: TauriState<'_, Network>,
+    key: String,
+) -> Reply<LicenseStatus> {
+    let mut pending = network.sign_in.lock().await;
+    let status = state
+        .licence(move |licensing| licensing.managed()?.install_offline(key))
+        .await?;
+    *pending = None;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -561,13 +622,12 @@ pub async fn open_licence_account() -> Reply<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
 
     #[test]
-    fn verifies_signature_installation_and_maximum_grant_lifetime() {
+    fn verifies_personal_grant_signature_and_maximum_lifetime() {
         let issuer = SigningKey::from_bytes(&[7; 32]);
-        let installation = SigningKey::from_bytes(&[8; 32]);
-        let other = SigningKey::from_bytes(&[9; 32]);
         let raw = issuer.verifying_key().to_bytes();
         let origin = "https://licence.example.test";
         let cfg = Config {
@@ -578,8 +638,8 @@ mod tests {
             json!({ "alg": "Ed25519", "typ": "raqsh-grant+jwt", "kid": digest(&raw) }).to_string(),
         );
         let payload = |exp| {
-            json!({ "v": 2, "iss": origin, "aud": AUDIENCE, "sub": Id::new_v4(), "device": Id::new_v4(),
-            "cnf": digest(installation.verifying_key().as_bytes()), "kind": "paid", "trialEnd": null, "iat": 1, "exp": exp })
+            json!({ "v": 3, "iss": origin, "aud": AUDIENCE, "sub": Id::new_v4(),
+                "kind": "paid", "trialEnd": null, "iat": 1, "exp": exp })
         };
         let issue = |payload: serde_json::Value| {
             let body = format!("{head}.{}", BASE64.encode(payload.to_string()));
@@ -589,26 +649,72 @@ mod tests {
             )
         };
         let token = issue(payload(1 + 30 * SECONDS_PER_DAY));
-        assert!(verify(&token, &cfg, &installation).is_some());
-        assert!(verify(&token, &cfg, &other).is_none());
-        assert!(
-            verify(
-                &issue(payload(2 + 30 * SECONDS_PER_DAY)),
-                &cfg,
-                &installation
-            )
-            .is_none()
-        );
+        let grant = verify(&token, &cfg).unwrap();
+        let credential = format!("{}.:", grant.sub);
+        assert!(!matches_account(&credential, grant.sub));
+        let credential = format!("{}.{}", grant.sub, BASE64.encode([8; 32]));
+        assert!(matches_account(&credential, grant.sub));
+        assert!(!matches_account(&credential, Id::new_v4()));
+        assert!(verify(&issue(payload(2 + 30 * SECONDS_PER_DAY)), &cfg).is_none());
         let mut tampered = token.clone();
         let last = if token.ends_with('A') { 'Q' } else { 'A' };
         tampered.replace_range(token.len() - 1.., &last.to_string());
-        assert!(verify(&tampered, &cfg, &installation).is_none());
+        assert!(verify(&tampered, &cfg).is_none());
+
+        let mut offline = payload(2);
+        offline["kind"] = json!("offline");
+        offline["exp"] = json!(null);
+        let token = issue(offline.clone());
+        let signed = verify(&token, &cfg).unwrap();
+        let cache = Cached {
+            token,
+            renewal: None,
+            observed: signed.iat,
+        };
+        assert_eq!(
+            Lease::new(signed, cache)
+                .status(Path::new("unused"))
+                .unwrap(),
+            LicenseStatus::OfflineLicensed
+        );
+        offline["kind"] = json!("paid");
+        assert!(verify(&issue(offline), &cfg).is_none());
+        let mut ended = payload(2);
+        ended["kind"] = json!("trial_ended");
+        ended["trialEnd"] = json!(1);
+        ended["exp"] = json!(null);
+        let token = issue(ended.clone());
+        let signed = verify(&token, &cfg).unwrap();
+        let cache = Cached {
+            token,
+            renewal: Some("example".into()),
+            observed: signed.iat,
+        };
+        assert_eq!(
+            Lease::new(signed, cache)
+                .status(Path::new("unused"))
+                .unwrap(),
+            LicenseStatus::ManagedExpired {
+                kind: Kind::Trial,
+                trial_end: Some(1),
+                can_renew: true
+            }
+        );
+        ended["trialEnd"] = json!(2);
+        assert!(verify(&issue(ended), &cfg).is_none());
+
+        let mut legacy = payload(1 + 30 * SECONDS_PER_DAY);
+        legacy["v"] = json!(2);
+        legacy["aud"] = json!(LEGACY_AUDIENCE);
+        legacy["device"] = json!(Id::new_v4());
+        legacy["cnf"] = json!(BASE64.encode([8; 32]));
+        assert_eq!(verify(&issue(legacy), &cfg).unwrap().v, 2);
 
         let mut trial = payload(1 + 7 * SECONDS_PER_DAY);
         trial["kind"] = json!("trial");
-        trial["trialEnd"] = json!(1 + 40 * SECONDS_PER_DAY);
-        assert!(verify(&issue(trial.clone()), &cfg, &installation).is_some());
+        trial["trialEnd"] = json!(1 + 28 * SECONDS_PER_DAY);
+        assert!(verify(&issue(trial.clone()), &cfg).is_some());
         trial["exp"] = json!(2 + 7 * SECONDS_PER_DAY);
-        assert!(verify(&issue(trial), &cfg, &installation).is_none());
+        assert!(verify(&issue(trial), &cfg).is_none());
     }
 }

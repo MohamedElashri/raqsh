@@ -94,22 +94,16 @@ export function createAdmin({ origin, auth, ledger, publicKeys, cookie, prefix, 
     const owner = form.get("account");
     const reference = form.get("reference");
     const code = form.get("code");
-    const device = form.get("device");
     const confirmed = () => { if (form.get("confirm") !== "yes") throw invalid(); };
     const actions = {
       purchase: [reference, () => ledger.recordPurchase(owner, reference)],
       refund: [reference, () => { confirmed(); ledger.refund(reference, owner); }],
       recover: [reference, () => { confirmed(); ledger.recoverPurchase(owner, reference); }],
-      extend: [owner, () => ledger.extendTrial(owner, integer(form.get("days")))],
-      courtesy: [owner, () => ledger.grantCourtesy(owner, integer(form.get("days"), true))],
-      "revoke-courtesy": [owner, () => { confirmed(); ledger.revokeCourtesy(owner); }],
-      "revoke-device": [device, () => { confirmed(); ledger.revoke(owner, device); }],
       "delete-account": [owner, () => { confirmed(); if (!uuid(owner)) throw invalid(); ledger.account(owner); ledger.deleteAccount(owner); }],
-      "create-offer": [code, () => ledger.createOffer({ code, kind: form.get("kind"), amount: integer(form.get("amount"), true),
+      "create-offer": [code, () => ledger.createOffer({ code, amount: integer(form.get("amount")),
         checkout: form.get("checkout"), maxClaims: integer(form.get("claims"), true), expiry: endOfDate(form.get("expiry")) })],
       "disable-offer": [code, () => ledger.disableOffer(code)],
       backup: ["entitlement ledger", confirmed],
-      hold: ["grant issuance", () => { confirmed(); ledger.holdAfterRestore(); }],
     };
     if (!Object.hasOwn(actions, action)) throw notFound();
     const [target, task] = actions[action];

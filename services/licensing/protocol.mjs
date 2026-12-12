@@ -1,11 +1,10 @@
-import { createHash, createPublicKey, randomBytes, sign, verify } from "node:crypto";
+import { createHash, createHmac, createPublicKey, randomBytes, sign } from "node:crypto";
 
-export const AUDIENCE = "raqsh.desktop.v2";
+export const AUDIENCE = "raqsh.desktop.v3";
 export const DAY = 86_400;
 export const TRIAL = 28 * DAY;
 export const TRIAL_LEASE = 7 * DAY;
 export const PAID_LEASE = 30 * DAY;
-export const DEVICES = 3;
 
 export class LicenceError extends Error {
   constructor(status, code, message, details = {}) {
@@ -30,12 +29,8 @@ export function decode(value, length) {
   return bytes;
 }
 
-export function verifyProof(key, purpose, origin, id, challenge, signature) {
-  const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key }, format: "jwk" });
-  const proof = Buffer.from(`Raqsh licence proof v1\n${origin}\n${purpose}\n${id}\n${challenge}`);
-  if (!verify(null, proof, publicKey, decode(signature, 64))) {
-    throw new LicenceError(403, "invalid_proof", "The installation could not prove possession of its key.");
-  }
+export function renewalProof(key, origin, owner, epoch) {
+  return createHmac("sha256", key).update(`Raqsh account renewal v1\n${origin}\n${owner}\n${epoch}`).digest();
 }
 
 export function signer(origin, privateKey) {
@@ -46,7 +41,7 @@ export function signer(origin, privateKey) {
   return {
     publicKey,
     issue(grant) {
-      const body = `${header}.${encode({ v: 2, iss: origin, aud: AUDIENCE, ...grant })}`;
+      const body = `${header}.${encode({ v: 3, iss: origin, aud: AUDIENCE, ...grant })}`;
       return `${body}.${sign(null, Buffer.from(body), privateKey).toString("base64url")}`;
     },
   };

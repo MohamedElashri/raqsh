@@ -31,7 +31,6 @@ services:
       RAQSH_ADMIN_SUBJECTS_FILE: /run/secrets/admin_subjects
       RAQSH_ADMIN_REQUIRED_ACR: "${RAQSH_ADMIN_REQUIRED_ACR:?set the provider's MFA assurance value}"
       RAQSH_KOFI_URL: "${RAQSH_KOFI_URL:-}"
-      RAQSH_HOLD_AFTER_RESTORE: "${RAQSH_HOLD_AFTER_RESTORE:-0}"
 volumes:
   ledger:
 secrets:

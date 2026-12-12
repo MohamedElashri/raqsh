@@ -1,34 +1,62 @@
 #!/bin/sh
 set -eu
 
-release=https://github.com/MohamedElashri/raqsh/releases/latest/download
+release_tag='@RAQSH_INSTALL_RELEASE@'
+release=https://github.com/MohamedElashri/raqsh/releases
+case "$release_tag" in
+    '@RAQSH_INSTALL_RELEASE@') release="$release/latest/download" ;;
+    *) release="$release/download/$release_tag" ;;
+esac
+trusted_key=${RAQSH_INSTALL_PUBLIC_KEY:-'@RAQSH_INSTALL_PUBLIC_KEY@'}
 
 fail() {
     printf '%s\n' "$*" >&2
     exit 1
 }
 
-[ "$#" -le 1 ] || fail "Usage: sh install.sh [--user | --system]"
-case "${1:---user}" in
-    --user) mode=user ;;
-    --system) mode=system ;;
-    -h|--help)
-        printf '%s\n' 'Usage: sh install.sh [--user | --system]' \
-            'The default installs for the current user. On Linux, --system installs with APT or DNF.'
-        exit 0
-        ;;
-    *) fail "Usage: sh install.sh [--user | --system]" ;;
-esac
+usage='Usage: sh install.sh [--user | --system] [--from-directory DIR] [--allow-downgrade]'
+mode=user
+package_dir=
+allow_downgrade=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --user) mode=user ;;
+        --system) mode=system ;;
+        --allow-downgrade) allow_downgrade=true ;;
+        --from-directory)
+            [ "$#" -ge 2 ] || fail "$usage"
+            package_dir=$(CDPATH='' cd -- "$2" && pwd) || fail "Could not open the release directory."
+            shift ;;
+        -h|--help) printf '%s\n' "$usage"; exit 0 ;;
+        *) fail "$usage" ;;
+    esac
+    shift
+done
 
-fetch() {
-    if command -v curl >/dev/null 2>&1; then
-        curl --proto '=https' --proto-redir '=https' -fsSL "$1" -o "$2"
-    elif command -v wget >/dev/null 2>&1; then
-        wget --https-only -q "$1" -O "$2"
+case "$trusted_key" in
+    RW*[!A-Za-z0-9+/=]*) fail "The trusted Raqsh public key is malformed." ;;
+    RW*) [ "${#trusted_key}" = 56 ] || fail "The trusted Raqsh public key is malformed." ;;
+    *) fail "Use the installer from the Raqsh website or set RAQSH_INSTALL_PUBLIC_KEY to the published project key." ;;
+esac
+command -v minisign >/dev/null 2>&1 || fail "Install minisign to verify the signed Raqsh release."
+
+fetch() (
+    limit=$3
+    deadline=$4
+    # Cap writes even when a server omits Content-Length or curl is older.
+    ulimit -f "$((limit / 512))" || exit 1
+    if [ -n "$package_dir" ]; then
+        [ -f "$package_dir/$1" ] && cp -- "$package_dir/$1" "$2" || exit 1
+    elif command -v curl >/dev/null 2>&1; then
+        curl --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+            --max-time "$deadline" --max-filesize "$limit" -fsSL "$release/$1" -o "$2" || exit 1
+    elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+        timeout "$deadline" wget --https-only --timeout=10 --tries=1 -q "$release/$1" -O "$2" || exit 1
     else
-        fail "Install curl or wget, then try again."
+        fail "Install curl, or wget with timeout, then try again."
     fi
-}
+    [ "$(wc -c < "$2")" -le "$limit" ]
+)
 
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -38,6 +66,54 @@ as_root() {
         sudo "$@"
     fi
 }
+
+version_valid() {
+    printf '%s\n' "$1" | awk -F . '
+        NR == 1 && NF == 3 {
+            for (i = 1; i <= 3; i++)
+                if ($i !~ /^(0|[1-9][0-9]*)$/ || length($i) > 9) exit 1
+            valid = 1
+        }
+        END { if (!valid || NR != 1) exit 1 }'
+}
+
+check_installed_version() {
+    downgrade=false
+    if ! version_valid "$1"; then
+        [ "$allow_downgrade" = true ] || fail "The installed Raqsh version is unknown. Use --allow-downgrade to replace it explicitly."
+        return
+    fi
+    if awk -v installed="$1" -v offered="$new_version" 'BEGIN {
+        split(installed, a, "."); split(offered, b, ".");
+        for (i = 1; i <= 3; i++) {
+            if (a[i]+0 > b[i]+0) exit 0;
+            if (a[i]+0 < b[i]+0) exit 1;
+        }
+        exit 1;
+    }'; then
+        downgrade=true
+        [ "$allow_downgrade" = true ] || fail "Raqsh $1 is installed. Use --allow-downgrade to install the older $new_version release."
+    fi
+}
+
+check_library_schema() (
+    database="$library_data/dev.local.raqsh/library/boards.sqlite3"
+    if [ -s "$database-wal" ] || [ -s "$database-journal" ]; then
+        fail "The Raqsh library has an active journal. Close Raqsh or reopen and close it to recover the library, then try again."
+    fi
+    if [ ! -e "$database" ] && [ ! -L "$database" ]; then exit 0; fi
+    [ -f "$database" ] && [ -r "$database" ] || fail "Could not read the Raqsh library schema."
+    [ -s "$database" ] || exit 0
+    magic=$(od -An -v -tx1 -N16 "$database" | tr -d '[:space:]')
+    [ "$magic" = 53514c69746520666f726d6174203300 ] || fail "Could not read the Raqsh library schema."
+    # SQLite stores the big-endian PRAGMA user_version in bytes 60 through 63.
+    schema=$(od -An -v -tu1 -j60 -N4 "$database" | awk '
+        NF == 4 { printf "%.0f\n", (($1 * 256 + $2) * 256 + $3) * 256 + $4; valid = 1 }
+        END { if (!valid) exit 1 }') || fail "Could not read the Raqsh library schema."
+    if ! awk -v schema="$schema" -v supported="$new_schema" 'BEGIN { exit !(schema <= supported) }'; then
+        fail "Raqsh $new_version supports library schema $new_schema, but the local library uses schema $schema."
+    fi
+)
 
 install_linux_user() (
     bundle=$1
@@ -50,9 +126,7 @@ install_linux_user() (
     opt="$HOME/.local/opt"
     app="$opt/raqsh"
     bin="$HOME/.local/bin"
-    data=${XDG_DATA_HOME:-"$HOME/.local/share"}
-    case "$data" in /*) ;; *) data="$HOME/.local/share" ;; esac
-    applications="$data/applications"
+    applications="$library_data/applications"
     launcher="$applications/raqsh-user.desktop"
     command="$bin/raqsh"
     target="$app/bin/raqsh"
@@ -64,6 +138,10 @@ install_linux_user() (
     if [ -L "$app" ] || { [ -e "$app" ] && [ ! -f "$app/.raqsh-user-install" ]; }; then
         fail "An unmanaged path already exists at $app."
     fi
+    if [ -d "$app" ]; then
+        check_installed_version "$(cat "$app/.raqsh-user-install")"
+    fi
+    check_library_schema
     if [ -L "$command" ]; then
         [ "$(readlink "$command")" = "$target" ] || fail "An unrelated command already exists at $command."
     elif [ -e "$command" ]; then
@@ -105,7 +183,7 @@ install_linux_user() (
 
     mkdir "$stage/next"
     cp -R "$bundle/bin" "$bundle/lib" "$bundle/share" "$stage/next/"
-    touch "$stage/next/.raqsh-user-install"
+    printf '%s\n' "$new_version" > "$stage/next/.raqsh-user-install"
     launcher_stage=$(mktemp "$applications/.raqsh-launcher.XXXXXXXX")
     # Exec quoting has two layers in desktop entries. Use an absolute executable
     # because the desktop session may not have ~/.local/bin on PATH.
@@ -145,16 +223,12 @@ case "$(uname -s):$(uname -m)" in
     Darwin:arm64|Darwin:x86_64)
         [ "$mode" = user ] || fail "macOS installs to ~/Applications. Use --user."
         asset=raqsh-macos-universal.zip
+        library_data="$HOME/Library/Application Support"
         ;;
     Linux:x86_64|Linux:amd64)
+        library_data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+        case "$library_data" in /*) ;; *) library_data="$HOME/.local/share" ;; esac
         if [ "$mode" = user ]; then
-            if [ -f "$0" ]; then
-                bundle=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-                if [ -f "$bundle/.raqsh-archive" ]; then
-                    install_linux_user "$bundle"
-                    exit 0
-                fi
-            fi
             asset=raqsh-linux-x86_64.tar.gz
         elif command -v apt-get >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then
             asset=raqsh-linux-x86_64.deb
@@ -190,9 +264,23 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-fetch "$release/SHA256SUMS" "$temp_dir/SHA256SUMS" || fail "Could not download the Raqsh release checksums."
-# Earlier releases have native packages only. Extract one for the user
-# instead of invoking a system package manager.
+fetch SHA256SUMS "$temp_dir/SHA256SUMS" 262144 20 || fail "Could not read the Raqsh release checksums."
+fetch SHA256SUMS.minisig "$temp_dir/SHA256SUMS.minisig" 16384 20 || fail "Could not read the Raqsh release signature."
+minisign -V -q -P "$trusted_key" -m "$temp_dir/SHA256SUMS" -x "$temp_dir/SHA256SUMS.minisig" \
+    || fail "Raqsh release signature verification failed."
+verify_asset() {
+    local_name=$1
+    expected=$(awk -v asset="$local_name" '$2 == asset && length($1) == 64 && $1 !~ /[^0-9a-f]/ { print $1 }' "$temp_dir/SHA256SUMS")
+    [ "${#expected}" -eq 64 ] || fail "No valid checksum for $local_name."
+    fetch "$local_name" "$temp_dir/$local_name" "$2" "$3" || fail "Could not read $local_name within the download limits."
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$temp_dir/$local_name")
+    else
+        actual=$(shasum -a 256 "$temp_dir/$local_name")
+    fi
+    [ "${actual%% *}" = "$expected" ] || fail "Checksum verification failed for $local_name."
+}
+# A signed release with native packages only can still be installed without sudo.
 if [ "$asset" = raqsh-linux-x86_64.tar.gz ] &&
    ! awk -v wanted="$asset" '$2 == wanted { found = 1 } END { exit !found }' "$temp_dir/SHA256SUMS"; then
     if command -v dpkg-deb >/dev/null 2>&1; then
@@ -203,15 +291,21 @@ if [ "$asset" = raqsh-linux-x86_64.tar.gz ] &&
         fail "This release needs dpkg-deb, rpm2archive, or bsdtar for a user install."
     fi
 fi
-expected=$(awk -v asset="$asset" '$2 == asset && length($1) == 64 && $1 !~ /[^0-9a-f]/ { print $1 }' "$temp_dir/SHA256SUMS")
-[ "${#expected}" -eq 64 ] || fail "No valid checksum for $asset."
+verify_asset RELEASE-METADATA 4096 20
+metadata="$temp_dir/RELEASE-METADATA"
+new_version=$(sed -n '1s/^version=//p' "$metadata")
+new_schema=$(sed -n '2s/^schema=//p' "$metadata")
+version_valid "$new_version" &&
+    printf '%s\n' "$new_schema" | awk 'NR == 1 && /^(0|[1-9][0-9]*)$/ && length <= 9 { valid = 1 } END { exit !(valid && NR == 1) }' &&
+    [ "$(cat "$metadata")" = "$(printf 'version=%s\nschema=%s\n' "$new_version" "$new_schema")" ] ||
+    fail "The signed release metadata is invalid."
+if [ -z "$package_dir" ] && [ "$release_tag" != '@RAQSH_INSTALL_RELEASE@' ] && [ "$release_tag" != "v$new_version" ]; then
+    fail "The signed package version does not match the installer release."
+fi
+
+check_library_schema
+verify_asset "$asset" 134217728 120
 package="$temp_dir/$asset"
-fetch "$release/$asset" "$package" || fail "Could not download $asset."
-case "$asset" in
-    *.zip) actual=$(shasum -a 256 "$package") ;;
-    *) actual=$(sha256sum "$package") ;;
-esac
-[ "${actual%% *}" = "$expected" ] || fail "Checksum verification failed for $asset."
 
 case "$asset" in
     *.tar.gz)
@@ -220,9 +314,31 @@ case "$asset" in
         ;;
     *.deb|*.rpm)
         if [ "$mode" = system ]; then
+            downgrade=false
             case "$asset" in
-                *.deb) as_root apt-get install -y "$package" ;;
-                *.rpm) as_root dnf install -y "$package" ;;
+                *.deb)
+                    if info=$(dpkg-query -W -f='${db:Status-Status} ${Version}' raqsh 2>/dev/null); then
+                        case "$info" in installed\ *) check_installed_version "${info#installed }" ;; esac
+                    fi
+                    if [ "$allow_downgrade" = true ]; then
+                        as_root apt-get install -y --allow-downgrades "$package"
+                    else
+                        as_root apt-get install -y -o APT::Get::allow-Downgrades=false \
+                            -o Dpkg::Options::=--refuse-downgrade "$package"
+                    fi ;;
+                *.rpm)
+                    installed=false
+                    if current=$(rpm -q --qf '%{VERSION}' raqsh 2>/dev/null); then
+                        installed=true
+                        check_installed_version "$current"
+                    fi
+                    if [ "$downgrade" = true ]; then
+                        as_root dnf downgrade -y "$package"
+                    elif [ "$installed" = true ]; then
+                        as_root dnf upgrade -y "$package"
+                    else
+                        as_root dnf install -y "$package"
+                    fi ;;
             esac
         else
             unpacked="$temp_dir/unpacked"
@@ -246,12 +362,18 @@ case "$asset" in
         mkdir -p "$app_dir"
         app_path="$app_dir/Raqsh.app"
         [ ! -L "$app_path" ] || fail "The installation path is a symbolic link: $app_path"
+        if [ -e "$app_path" ]; then
+            [ -d "$app_path" ] || fail "The installation path is not an app: $app_path"
+            current=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app_path/Contents/Info.plist" 2>/dev/null || :)
+            check_installed_version "$current"
+        fi
         app_stage=$(mktemp -d "$app_dir/.raqsh-install.XXXXXXXX")
         ditto -x -k "$package" "$app_stage"
         app="$app_stage/Raqsh.app"
         codesign --verify --deep --strict "$app"
+        [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$new_version" ] ||
+            fail "The app version does not match the signed release."
         if [ -e "$app_path" ]; then
-            [ -d "$app_path" ] || fail "The installation path is not an app: $app_path"
             mv "$app_path" "$app_stage/previous.app"
         fi
         mv "$app" "$app_path"

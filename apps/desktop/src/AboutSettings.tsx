@@ -18,8 +18,9 @@ const fontNotices = import.meta.glob<string>(
 type Stage = "disabled" | "idle" | "current" | "available" | "downloaded" | "installed";
 type UpdateInfo = { currentVersion: string; version: string | null; stage: Stage };
 export type LicenseStatus = { state: "trial"; daysRemaining: number; refreshAfterSeconds: number }
-  | { state: "expired" } | { state: "licensed" } | { state: "activationRequired" }
-  | { state: "managed"; kind: "trial" | "paid"; expiresAt: number; trialEnd: number | null; renew: boolean; refreshAfterSeconds: number };
+  | { state: "expired" } | { state: "licensed" } | { state: "offlineLicensed" } | { state: "signInRequired" }
+  | { state: "managedExpired"; kind: "trial" | "paid"; trialEnd: number | null; canRenew: boolean }
+  | { state: "managed"; kind: "trial" | "paid"; expiresAt: number; trialEnd: number | null; renew: boolean; canRenew: boolean; refreshAfterSeconds: number };
 const actions = {
   idle: ["check_update", "Check for updates", "Checking GitHub…"],
   current: ["check_update", "Check again", "Checking GitHub…"],
@@ -183,7 +184,7 @@ export function AboutSettings({ onClose, onBack, licenseStatus, licenseError, on
       {action && <button type="button" className="primary" disabled={busy} onClick={() => void perform()}>{action[1]}</button>}
     </section>
     <footer className="about-credits">
-      <p>Copyright © 2026 <a href={aboutLinks.author} onClick={openLink}>Mohamed Elashri</a></p>
+      <p>Copyright © 2026 <a href={aboutLinks.author} onClick={openLink}>Mohamed Elashri</a> · <a href={aboutLinks.privacy} onClick={openLink}>Privacy</a></p>
       <details>
         <summary>{edition.licenseTitle}</summary>
         <pre tabIndex={0} aria-label="Raqsh license">{license}</pre>

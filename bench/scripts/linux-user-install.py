@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 
@@ -33,7 +34,7 @@ def checksum(package):
         return f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {package.name}\n'
 
 
-def verify(archive, legacy_deb):
+def verify(archive, legacy_deb, release_metadata):
     with tempfile.TemporaryDirectory(prefix="raqsh-user-install-") as directory:
         root = Path(directory)
         home = root / 'User "home"'
@@ -45,7 +46,25 @@ def verify(archive, legacy_deb):
         package = downloads / ASSET
         package.symlink_to(archive.resolve(strict=True))
         checksums = downloads / "SHA256SUMS"
-        checksums.write_text(f'{"0" * 64}  {ASSET}\n')
+        private_key = root / "installer.key"
+        public_key = root / "installer.pub"
+        subprocess.run(["minisign", "-G", "-W", "-s", private_key, "-p", public_key], check=True, capture_output=True)
+        signature = checksums.with_suffix(".minisig")
+        metadata = downloads / "RELEASE-METADATA"
+        fixture = release_metadata.read_text().splitlines() if release_metadata else ["version=0.3.1", "schema=4"]
+        current_version = fixture[0].removeprefix("version=")
+        current_schema = int(fixture[1].removeprefix("schema="))
+
+        def make_metadata(version=current_version, schema=current_schema):
+            metadata.write_text(f"version={version}\nschema={schema}\n")
+
+        def sign_checksums(assets):
+            checksums.write_text(assets + checksum(metadata))
+            subprocess.run(["minisign", "-S", "-q", "-s", private_key, "-m", checksums, "-x", signature], check=True)
+
+        make_metadata()
+        corrupt_checksum = f'{"0" * 64}  {ASSET}\n'
+        checksums.write_text(corrupt_checksum)
 
         write_command(commands, "curl", '''
             for argument do
@@ -59,17 +78,27 @@ def verify(archive, legacy_deb):
             exit 1
         ''')
         env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data),
-                   PATH=f"{commands}:{os.environ['PATH']}", RAQSH_TEST_DOWNLOADS=str(downloads))
+                   PATH=f"{commands}:{os.environ['PATH']}", RAQSH_TEST_DOWNLOADS=str(downloads),
+                   RAQSH_INSTALL_PUBLIC_KEY=public_key.read_text().splitlines()[1])
 
+        checksums.write_bytes(b"x" * (256 * 1024 + 1))
+        assert "Could not read the Raqsh release checksums" in install(env, success=False)
+        assert not (home / ".local").exists()
+        checksums.write_text(corrupt_checksum)
+        assert "Could not read the Raqsh release signature" in install(env, success=False)
+        sign_checksums(corrupt_checksum)
+        checksums.write_text(checksum(package))
+        assert "signature verification failed" in install(env, success=False)
+        checksums.write_text(corrupt_checksum + checksum(metadata))
         assert "Checksum verification failed" in install(env, success=False)
         assert not (home / ".local").exists()
         if legacy_deb:
             old_package = downloads / DEB
             old_package.symlink_to(legacy_deb.resolve(strict=True))
-            checksums.write_text(checksum(old_package))
+            sign_checksums(checksum(old_package))
             install(env)
             assert (home / ".local/opt/raqsh/bin/raqsh-mcp").is_file()
-        checksums.write_text(checksum(package))
+        sign_checksums(checksum(package))
         install(env)
 
         app = home / ".local/opt/raqsh"
@@ -101,24 +130,54 @@ def verify(archive, legacy_deb):
         assert command.resolve(strict=True) == app / "bin/raqsh"
         assert (library / "preferences.json").read_text() == '{"appearance":"dark"}'
 
-        subprocess.run(["tar", "-xzf", archive, "-C", root], check=True)
         write_command(commands, "curl", "exit 1")
-        subprocess.run(["sh", root / "raqsh/install.sh"], env=env, check=True, capture_output=True)
+        install(env, "--from-directory", str(downloads))
         assert command.resolve(strict=True) == app / "bin/raqsh"
+        offline = ("--from-directory", str(downloads))
+        marker = app / ".raqsh-user-install"
+
+        def release(version, schema=current_schema):
+            make_metadata(version, schema)
+            sign_checksums(checksum(package))
+
+        assert marker.read_text() == current_version + "\n"
+        release("0.2.0")
+        assert "Use --allow-downgrade" in install(env, *offline, success=False)
+        assert marker.read_text() == current_version + "\n"
+        database = library / "boards.sqlite3"
+        with sqlite3.connect(database) as db:
+            db.execute(f"PRAGMA user_version={current_schema + 1}")
+            db.execute("CREATE TABLE preserve_me (value TEXT)")
+            db.execute("INSERT INTO preserve_me VALUES ('saved board')")
+        original_database = database.read_bytes()
+        assert f"local library uses schema {current_schema + 1}" in install(env, *offline, "--allow-downgrade", success=False)
+        assert marker.read_text() == current_version + "\n"
+        assert database.read_bytes() == original_database
+        release("0.2.0", current_schema + 1)
+        journal = database.with_name(f"{database.name}-journal")
+        journal.write_bytes(b"fixture")
+        assert "active journal" in install(env, *offline, "--allow-downgrade", success=False)
+        journal.unlink()
+        install(env, *offline, "--allow-downgrade")
+        assert marker.read_text() == "0.2.0\n"
+        assert database.read_bytes() == original_database
+        marker.write_text("")
+        assert "installed Raqsh version is unknown" in install(env, *offline, success=False)
+        install(env, *offline, "--allow-downgrade")
 
         command.unlink()
         command.write_text("Unrelated user file")
-        result = subprocess.run(["sh", root / "raqsh/install.sh"], env=env, text=True, capture_output=True)
-        assert result.returncode and "An unrelated command already exists" in result.stderr
+        assert "An unrelated command already exists" in install(env, "--from-directory", str(downloads), success=False)
         assert command.read_text() == "Unrelated user file"
         assert not (downloads / "sudo-was-called").exists()
         assert not list(app.parent.glob(".raqsh-install.????????"))
-    print("Linux user install passed without sudo, including checksum rejection, offline install, upgrade, and rollback.")
+    print("Linux user install passed signature checks, offline upgrades, rollback, and downgrade and schema protections.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--legacy-deb", type=Path)
+    parser.add_argument("--release-metadata", type=Path)
     args = parser.parse_args()
-    verify(args.archive, args.legacy_deb)
+    verify(args.archive, args.legacy_deb, args.release_metadata)

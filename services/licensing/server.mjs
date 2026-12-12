@@ -35,7 +35,8 @@ async function json(request, keys) {
   return value;
 }
 
-export function service({ origin, ledger, issuer, auth, product, adminAuth, trustedProxy, payments }) {
+export function service({ origin, ledger, issuer, auth, product, adminAuth, trustedProxy, payments, renewalKey }) {
+  if (renewalKey?.length !== 32) throw new Error("Configure the account renewal key.");
   if (trustedProxy && !isIP(trustedProxy)) throw new Error("Configure the direct reverse proxy's IP address.");
   const secure = new URL(origin).protocol === "https:";
   const prefix = secure ? "__Host-" : "";
@@ -106,24 +107,20 @@ export function service({ origin, ledger, issuer, auth, product, adminAuth, trus
         const address = requestAddress(request);
         rate(apiRate, address, 600, 60_000);
         switch (path) {
-          case "/v1/pairings": {
+          case "/v1/sign-ins": {
             rate(authRate, address, 60, 60_000);
-            const { key } = await json(request, ["key"]);
-            const pairing = ledger.createPairing(key);
-            return send(201, { ...pairing, url: `${origin}/activate?id=${pairing.id}` });
+            const { secretHash } = await json(request, ["secretHash"]);
+            const flow = ledger.createSignIn(secretHash);
+            return send(201, { ...flow, url: `${origin}/desktop/sign-in?id=${flow.id}` });
           }
-          case "/v1/pairings/complete": {
-            const { id, proof } = await json(request, ["id", "proof"]);
-            const grant = ledger.finishPairing(id, proof);
-            return grant ? send(200, { grant: issuer.issue(grant) }) : send(202, { pending: true });
-          }
-          case "/v1/challenges": {
-            const { device } = await json(request, ["device"]);
-            return send(200, { nonce: ledger.challenge(device) });
+          case "/v1/sign-ins/complete": {
+            const { id, secret } = await json(request, ["id", "secret"]);
+            const result = ledger.finishSignIn(id, secret, renewalKey);
+            return result ? send(200, { grant: issuer.issue(result.grant), renewal: result.renewal }) : send(202, { pending: true });
           }
           case "/v1/renew": {
-            const { device, nonce, proof } = await json(request, ["device", "nonce", "proof"]);
-            return send(200, { grant: issuer.issue(ledger.renew(device, nonce, proof)) });
+            const { renewal } = await json(request, ["renewal"]);
+            return send(200, { grant: issuer.issue(ledger.renew(renewal, renewalKey)) });
           }
           default: throw notFound();
         }
@@ -153,23 +150,23 @@ export function service({ origin, ledger, issuer, auth, product, adminAuth, trus
           return send(200, portal.checkout(pending));
         }
         if (path === "/" || path === "/account") return send(200, session
-          ? portal.account({ ...ledger.account(session.owner), notice: url.searchParams.get("claimed") === "1" }, session, product, payments)
-          : portal.page("Raqsh licence", '<p><a href="/auth/start">Sign in to manage your devices</a></p>'));
+          ? portal.account({ ...ledger.account(session.owner), notice: url.searchParams.get("claimed") === "1" }, session, product, payments, ledger.isRetired())
+          : portal.page("Raqsh licence", '<p><a href="/auth/start">Sign in to manage your licence</a></p>'));
         if (path === "/privacy") return send(200, portal.privacy());
-        if (path === "/activate") {
-          const entry = ledger.pairing(url.searchParams.get("id"));
-          return send(200, portal.activate(entry.id, digest(entry.id).slice(0, 8), session));
+        if (path === "/desktop/sign-in") {
+          const entry = ledger.signIn(url.searchParams.get("id"));
+          return send(200, portal.desktopSignIn(entry.id, digest(entry.id).slice(0, 8), session));
         }
-        if (path === "/account/delete" && session) return send(200, portal.deleteAccount(session));
+        if (path === "/account/delete" && session) return send(200, portal.deleteAccount(session, ledger.account(session.owner).paid));
         if (path === "/auth/start") {
           rate(authRate, requestAddress(request), 60, 60_000);
-          const pairing = url.searchParams.get("pairing");
-          if (pairing) ledger.pairing(pairing);
+          const desktopSignIn = url.searchParams.get("desktopSignIn");
+          if (desktopSignIn) ledger.signIn(desktopSignIn);
           for (const [key, flow] of signin) if (flow.expires <= Date.now()) signin.delete(key);
           if (signin.size >= 2000) throw new LicenceError(429, "retry_later", "Try again shortly.");
           const flow = await auth.begin();
           const id = opaque();
-          signin.set(id, { flow, pairing, expires: Date.now() + 10 * 60_000 });
+          signin.set(id, { flow, desktopSignIn, expires: Date.now() + 10 * 60_000 });
           return redirect(String(flow.url), [cookie("raqsh-auth", id, 600)]);
         }
         if (path === "/auth/callback") {
@@ -183,7 +180,7 @@ export function service({ origin, ledger, issuer, auth, product, adminAuth, trus
           const signedIn = typeof subject === "string" ? ledger.createSession(subject)
             : ledger.createSession(subject.subject, subject.emailKey);
           ledger.logout(token);
-          return redirect(record.pairing ? `/activate?id=${record.pairing}` : "/account",
+          return redirect(record.desktopSignIn ? `/desktop/sign-in?id=${record.desktopSignIn}` : "/account",
             [cookie("raqsh-auth", "", 0), cookie("raqsh-license", signedIn, 12 * 3600)]);
         }
         throw notFound();
@@ -199,16 +196,26 @@ export function service({ origin, ledger, issuer, auth, product, adminAuth, trus
           rate(offerRate, session.owner, 12, 10 * 60_000);
           ledger.beginCheckout(session.owner, session.emailKey, product, priceInCents);
           return redirect("/account/checkout");
-        case "/activate":
+        case "/desktop/sign-in":
           rate(approvalRate, session.owner, 12, 10 * 60_000);
-          ledger.approvePairing(form.get("pairing"), session.owner);
-          return send(200, portal.page("Installation approved", "<p>Return to the Raqsh app to finish.</p>"));
-        case "/account/name": ledger.nameDevice(session.owner, form.get("device"), form.get("label")); return redirect("/account");
+          ledger.approveSignIn(form.get("signIn"), session.owner);
+          return send(200, portal.page("Sign-in approved", "<p>Return to the Raqsh app to finish signing in.</p>"));
+        case "/account/recover":
+          rate(offerRate, session.owner, 12, 10 * 60_000);
+          ledger.recoverPurchase(session.owner, form.get("reference")?.trim(), { verifyReceipt: true });
+          return redirect("/account");
+        case "/account/offline-licence": {
+          rate(offerRate, session.owner, 12, 10 * 60_000);
+          const licence = issuer.issue(ledger.offlineGrant(session.owner));
+          return response.writeHead(200, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Content-Disposition": 'attachment; filename="raqsh-offline-licence.txt"',
+          }).end(licence + "\n");
+        }
         case "/account/redeem":
           rate(offerRate, session.owner, 12, 10 * 60_000);
           ledger.redeem(session.owner, form.get("code"));
           return redirect("/account?claimed=1");
-        case "/account/revoke": ledger.revoke(session.owner, form.get("device")); return redirect("/account");
         case "/account/delete": ledger.deleteAccount(session.owner); return redirect("/account", [cookie("raqsh-license", "", 0)]);
         case "/auth/logout": ledger.logout(token); return redirect("/account", [cookie("raqsh-license", "", 0)]);
         default: throw notFound();
@@ -256,7 +263,9 @@ async function start(env) {
   const auth = await identity({ origin, issuer: env.RAQSH_OIDC_ISSUER, id: env.RAQSH_OIDC_CLIENT_ID,
     secret: readFileSync(env.RAQSH_OIDC_SECRET_FILE, "utf8").trim(), subjectKey, checkoutEmailKey: payments?.emailKey });
   const adminAuth = await configureAdmin(env, origin, subjectKey);
-  if (env.RAQSH_HOLD_AFTER_RESTORE === "1") ledger.holdAfterRestore();
+  if (env.RAQSH_HOLD_AFTER_RESTORE === "1") {
+    throw new Error("Reconcile payments on the restored ledger, then run prepare-restored-ledger before reopening the service.");
+  }
   ledger.transaction((now) => ledger.collect(now));
   const sweep = setInterval(() => {
     try { ledger.transaction((now) => ledger.collect(now)); }
@@ -267,7 +276,7 @@ async function start(env) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid licence service port.");
   const bind = env.RAQSH_LICENCE_BIND ?? "127.0.0.1";
   if (!["127.0.0.1", "0.0.0.0"].includes(bind)) throw new Error("Invalid licence service bind address.");
-  const server = service({ origin, ledger, issuer, auth, adminAuth, product, payments, trustedProxy: env.RAQSH_TRUSTED_PROXY });
+  const server = service({ origin, ledger, issuer, auth, adminAuth, product, payments, renewalKey: subjectKey, trustedProxy: env.RAQSH_TRUSTED_PROXY });
   server.listen(port, bind, () => console.log("Raqsh licence service ready."));
   process.once("SIGTERM", () => {
     clearInterval(sweep);

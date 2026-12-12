@@ -14,11 +14,11 @@ Raqsh is a local-first whiteboard for planning software work on macOS and Linux.
 
 ## Licensing
 
-The upcoming release is planned to offer a full **28-day trial** and a **$10 USD one-time licence per person** for up to **three registered devices**. Activation and periodic renewal use a licence account. Signed grants support offline editing for up to seven days during the trial and 30 days after purchase. Existing boards remain readable and exportable after a grant expires. [Trial and purchase availability](https://melashri.net/raqsh/#licensing)
+The upcoming release is planned to offer a full **28-day trial** and a **$10 USD one-time licence per person** for use on **all your computers**, including at work. Each person needs their own licence under this honour-based policy. Sign in with your licence account to start the trial or use your purchase. There is no device registration. Signed grants support offline editing for up to seven days during the trial and 30 days after purchase. Existing boards remain readable and exportable after a grant expires. [Trial and purchase availability](https://melashri.net/raqsh/#licensing)
 
 [Run the licence service with Docker and configure the admin panel](docs/development.md#deploy-the-licence-service-with-docker)
 
-[Download the current release](https://github.com/MohamedElashri/raqsh/releases/latest) · [Installation and system requirements](https://melashri.net/raqsh/#download) · [Install on Linux without sudo](docs/linux-install.md)
+[Download and installation requirements](https://melashri.net/raqsh/#download) · [Install on Linux without sudo](docs/linux-install.md)
 
 ## Features
 
@@ -48,4 +48,4 @@ Use `-Dbuildtype=debug` to retain full debug symbols.
 
 ## LICENCE
 
-This source checkout and earlier public builds carry the PolyForm Noncommercial License 1.0.0. Trial release packages carry their applicable terms in **Settings → About**. [Read the source licence](LICENSE) · [End User Licence Agreement](https://melashri.net/raqsh/eula/)
+This source checkout and earlier public builds carry the PolyForm Noncommercial License 1.0.0. Trial release packages carry their applicable terms in **Settings → About**. [Read the source licence](LICENSE) · [End User Licence Agreement](https://melashri.net/raqsh/eula/) · [Privacy](https://melashri.net/raqsh/privacy/)

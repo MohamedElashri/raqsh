@@ -15,7 +15,7 @@ pub mod bridge;
 pub mod templates;
 mod verification;
 
-const DB_VERSION: u32 = 2;
+pub const DB_VERSION: u32 = 2;
 const LOCAL_ACTOR: &str = "desktop";
 const PAGE_SIZE: usize = 100;
 // Reserve room for the portable envelope, title, and JSON separators.
