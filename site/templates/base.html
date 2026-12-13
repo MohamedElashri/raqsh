@@ -22,7 +22,7 @@
         <a class="nav-pricing" href="{{ relURL "/#pricing" }}">Pricing</a>
         <a href="{{ .Data.downloads.source }}">GitHub</a>
       </nav>
-      <a class="button button-primary header-download" href="{{ relURL "/#download" }}">Download</a>
+      <a class="button button-primary header-download" href="{{ relURL "/#download" }}">{{ if .Data.release.tag }}Download{{ else }}Release status{{ end }}</a>
     </div>
   </header>
   {{ template "content" . }}
@@ -34,7 +34,7 @@
       <nav aria-label="Footer">
         <a href="{{ relURL "/#licensing" }}">Trial and pricing</a>
         <a href="{{ .Data.downloads.source }}">GitHub</a>
-        <a href="{{ .Data.downloads.source }}/releases/tag/{{ .Data.release.tag }}">Releases</a>
+        {{ if .Data.release.tag }}<a href="{{ .Data.downloads.source }}/releases/tag/{{ .Data.release.tag }}">Releases</a>{{ end }}
         <a href="{{ .Data.downloads.source }}/issues">Issues</a>
         <a href="{{ relURL "/eula/" }}">Licence terms</a>
         <a href="{{ relURL "/privacy/" }}">Privacy</a>

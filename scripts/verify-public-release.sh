@@ -6,7 +6,7 @@ tag=$2
 directory=$3
 repository=MohamedElashri/raqsh
 
-printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+sh "$(dirname "$0")/release-version.sh" "$tag" >/dev/null
 fetch() {
     curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 30 --max-filesize 262144 "$1" -o "$2"
 }

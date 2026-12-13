@@ -1,5 +1,5 @@
 use crate::release_metadata::{
-    CHECKSUMS_BYTES, METADATA_BYTES, PACKAGE_BYTES, SIGNATURE_BYTES, SignedRelease,
+    CHECKSUMS_BYTES, METADATA_BYTES, PACKAGE_BYTES, SIGNATURE_BYTES, SignedRelease, display_version,
 };
 use semver::Version;
 use std::{
@@ -158,7 +158,8 @@ fn require_newer(offered: &Version, installed: &Version) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "Raqsh {installed} is already installed. Check again for a newer update."
+            "Raqsh {} is already installed. Check again for a newer update.",
+            display_version(installed)
         )))
     }
 }

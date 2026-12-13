@@ -10,7 +10,7 @@ files=(install.sh install-public-key.txt RELEASE-COMMIT RELEASE-METADATA LICENCE
     raqsh-linux-x86_64.tar.gz raqsh-linux-x86_64.deb raqsh-linux-x86_64.rpm
     raqsh-macos-universal.zip raqsh-macos-universal.app.tar.gz SHA256SUMS SHA256SUMS.minisig)
 
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+version=$(sh scripts/release-version.sh "$tag")
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -37,37 +37,27 @@ if [[ "$mode" == draft ]]; then
     if [[ -z "$id" ]]; then
         # Creating through REST yields the numeric ID even before the draft is visible by tag.
         id=$(gh api --method POST "repos/$repository/releases" -f tag_name="$tag" -f target_commitish="$commit" \
-            -F draft=true -F generate_release_notes=true --jq .id)
+            -f name="Raqsh ${tag#v}" -F draft=true -F generate_release_notes=true --jq .id)
     fi
 else
     test "$mode" = publish
     assets="$scratch/assets"
     mkdir "$assets"
     # Publishing must advance the stable channel, even if an older release was marked latest.
-    id=$(python3 - "$tag" "$scratch/releases.json" <<'PY'
-import json
-import re
-import sys
-
-tag = sys.argv[1]
-def version(value):
-    return tuple(map(int, value[1:].split(".")))
-
-with open(sys.argv[2]) as source:
-    releases = [release for page in json.load(source) for release in page]
-if any(
-    not release["draft"] and not release["prerelease"]
-    and re.fullmatch(r"v\d+\.\d+\.\d+", release["tag_name"])
-    and version(release["tag_name"]) >= version(tag)
-    for release in releases
-):
-    sys.exit("The approved draft must advance the public release version.")
-drafts = [release["id"] for release in releases if release["draft"] and release["tag_name"] == tag]
-if len(drafts) != 1:
-    sys.exit("Expected one draft release for this tag.")
-print(drafts[0])
-PY
-    )
+    published=$(jq -r '.[][] | select(.draft == false and .prerelease == false) | .tag_name' "$scratch/releases.json")
+    while IFS= read -r published_tag; do
+        if [[ "$published_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            published_version=${published_tag#v}
+        elif ! published_version=$(sh scripts/release-version.sh "$published_tag" 2>/dev/null); then
+            continue
+        fi
+        dpkg --compare-versions "$version" gt "$published_version" || {
+            printf '%s\n' "The approved draft must advance the public release version ($published_tag)." >&2
+            exit 1
+        }
+    done <<< "$published"
+    id=$(jq -er --arg tag "$tag" '[.[][] | select(.draft and .tag_name == $tag)] |
+        if length == 1 then .[0].id else error("Expected one draft release for this tag.") end' "$scratch/releases.json")
 fi
 [[ "$id" =~ ^[0-9]+$ ]]
 gh api "repos/$repository/releases/$id" > "$release"

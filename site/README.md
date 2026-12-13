@@ -19,11 +19,11 @@ The **Publish website** workflow deploys changes to `site/` from `main` and supp
 
 ## Trial pricing
 
-Set `data/release.json` to the exact public tag to feature. The historical
-`v0.3.0` pin serves the PolyForm packages directly. For later tags the
-build verifies the immutable release, signed manifests, package digests,
-licence edition, and bundled terms. Links for packages, installer and
-managed terms all target the selected release.
+Set `data/release.json` to `{"tag":null}` before launch. The site shows
+release status and the source build link until the first release. Set
+the exact `vMMYYYYNN` tag after publication. The build verifies the
+immutable release, signed manifests, package digests, licence edition
+and bundled terms. The download and installer links use that verified tag.
 
 Set `license_product` in `data/downloads.toml` after verifying a real
 payment through the service. Checkout is shown for a verified managed

@@ -5,6 +5,7 @@ key=$1
 tag=$2
 directory=$3
 release=${4:-}
+version=$(sh "$(dirname "$0")/release-version.sh" "$tag")
 
 fail() {
     printf '%s\n' "$*" >&2
@@ -54,7 +55,9 @@ done
     fail "The installer public key does not match the repository key."
 grep -Fxq "release_tag='$tag'" "$directory/install.sh" ||
     fail "The installer does not target $tag."
-[ "$(sed -n '1p' "$directory/RELEASE-METADATA")" = "version=${tag#v}" ] ||
+grep -Fxq "release_version='$version'" "$directory/install.sh" ||
+    fail "The installer does not expect the package version for $tag."
+[ "$(sed -n '1p' "$directory/RELEASE-METADATA")" = "version=$version" ] ||
     fail "The signed release metadata does not target $tag."
 grep -Eq '^[0-9a-f]{40}$' "$directory/RELEASE-COMMIT" || fail "Invalid signed source commit."
 jq -e --arg tag "$tag" --argjson managed "$managed" '
@@ -69,7 +72,7 @@ if [ "$managed" = true ]; then
         fail "The approved terms do not match the licence metadata for $tag."
 fi
 root="https://github.com/MohamedElashri/raqsh/releases/download/$tag"
-jq -e --arg version "${tag#v}" --arg root "$root" '
+jq -e --arg version "$version" --arg root "$root" '
     .version == $version and
     .platforms["linux-x86_64-deb"].url == ($root + "/raqsh-linux-x86_64.deb") and
     .platforms["linux-x86_64-rpm"].url == ($root + "/raqsh-linux-x86_64.rpm") and

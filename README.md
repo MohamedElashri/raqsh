@@ -1,6 +1,5 @@
 # Raqsh
 
-[![Latest release](https://img.shields.io/github/v/release/MohamedElashri/raqsh)](https://github.com/MohamedElashri/raqsh/releases/latest)
 [![CI status on main](https://github.com/MohamedElashri/raqsh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MohamedElashri/raqsh/actions/workflows/ci.yml)
 
 Raqsh is a local-first whiteboard for planning software work on macOS and Linux. Open a project folder, sketch a change, and share the plan with a coding agent when you need one.
@@ -18,14 +17,14 @@ The upcoming release is planned to offer a full **28-day trial** and a **$10 USD
 
 [Run the licence service with Docker and configure the admin panel](docs/development.md#deploy-the-licence-service-with-docker)
 
-[Download and installation requirements](https://melashri.net/raqsh/#download) · [Install on Linux without sudo](docs/linux-install.md)
+Packaged downloads will be available at launch. [Release status](https://melashri.net/raqsh/#download)
 
 ## Features
 
 - Draw and write on an Excalidraw canvas. Turn ideas into task cards, link dependencies, and track progress.
 - Pair Codex, Claude Code, or another MCP client to share board context and send feedback from the canvas. [Supported clients and setup](docs/development.md#coding-harnesses)
 - Work offline with boards stored on your device. Export a portable board file, PNG, or SVG.
-- Use the quick tour to practise linking cards, updating progress, and sending agent feedback. Adjust the theme, interface font, and text size in Settings. [New in v0.3.0](docs/releases/v0.3.0.md)
+- Use the quick tour to practise linking cards, updating progress, and sending agent feedback. Adjust the theme, interface font, and text size in Settings.
 
 [Build from source](docs/development.md) · [Report a bug](https://github.com/MohamedElashri/raqsh/issues/new) · [Contribute](https://github.com/MohamedElashri/raqsh/compare) · [Leave a tip on Ko-fi](https://ko-fi.com/melashri)
 

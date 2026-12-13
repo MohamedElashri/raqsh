@@ -60,10 +60,14 @@ fn main() -> tauri::Result<()> {
             serde_json::from_str(include_str!("../generated/licence-service.json"))
                 .unwrap_or_default();
         let terms = include_bytes!("../generated/Raqsh-LICENSE.txt");
+        let version =
+            semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo package version");
+        let version = release_metadata::calendar_version(&version)
+            .expect("package version must correspond to a vMMYYYYNN release tag");
         println!(
             "{}",
             serde_json::json!({
-                "tag": concat!("v", env!("CARGO_PKG_VERSION")),
+                "tag": format!("v{version}"),
                 "edition": edition,
                 "origin": service.get("origin"),
                 "termsSha256": release_metadata::sha256_hex(terms),

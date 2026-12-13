@@ -2,6 +2,7 @@
 set -eu
 
 release_tag='@RAQSH_INSTALL_RELEASE@'
+release_version='@RAQSH_INSTALL_VERSION@'
 release=https://github.com/MohamedElashri/raqsh/releases
 case "$release_tag" in
     '@RAQSH_INSTALL_RELEASE@') release="$release/latest/download" ;;
@@ -299,7 +300,7 @@ version_valid "$new_version" &&
     printf '%s\n' "$new_schema" | awk 'NR == 1 && /^(0|[1-9][0-9]*)$/ && length <= 9 { valid = 1 } END { exit !(valid && NR == 1) }' &&
     [ "$(cat "$metadata")" = "$(printf 'version=%s\nschema=%s\n' "$new_version" "$new_schema")" ] ||
     fail "The signed release metadata is invalid."
-if [ -z "$package_dir" ] && [ "$release_tag" != '@RAQSH_INSTALL_RELEASE@' ] && [ "$release_tag" != "v$new_version" ]; then
+if [ -z "$package_dir" ] && [ "$release_tag" != '@RAQSH_INSTALL_RELEASE@' ] && [ "$release_version" != "$new_version" ]; then
     fail "The signed package version does not match the installer release."
 fi
 

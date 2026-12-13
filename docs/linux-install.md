@@ -4,7 +4,9 @@ Raqsh’s user archive is for x86-64 Linux. The machine needs the system GTK 3 a
 
 ## Install for your user
 
-Use the signed installer from v0.3.1 or later. Replace any installer saved from v0.2.3 or earlier. Download `install.sh`, `SHA256SUMS`, and `SHA256SUMS.minisig` from the same release. Get the [project Minisign key](https://melashri.net/raqsh/keys/raqsh-minisign.pub) from the project website or [the version-controlled key file](../site/static/keys/raqsh-minisign.pub). Its SHA-256 fingerprint, including the final newline, is `23a64998ec4e4026062e8170255d5f02fa6ce59679bf52ed66fdf6db6bb0fb4c`. Compare it with a copy you already trust if you have one. [GitHub releases](https://github.com/MohamedElashri/raqsh/releases)
+Packaged downloads will be available at launch. You can [build from source](development.md) while you wait. [Release status](https://melashri.net/raqsh/#download)
+
+Use the signed installer from a release tagged `vMMYYYYNN`. If you are upgrading from v0.2.3 or another older release, close Raqsh and use the new installer once. The existing app updater expects the old tag format. Download `install.sh`, `SHA256SUMS`, and `SHA256SUMS.minisig` from the same release. Get the [project Minisign key](https://melashri.net/raqsh/keys/raqsh-minisign.pub) from the project website or [the version-controlled key file](../site/static/keys/raqsh-minisign.pub). Its SHA-256 fingerprint, including the final newline, is `23a64998ec4e4026062e8170255d5f02fa6ce59679bf52ed66fdf6db6bb0fb4c`. Compare it with a copy you already trust if you have one. [GitHub releases](https://github.com/MohamedElashri/raqsh/releases)
 
 ```sh
 RAQSH_TRUSTED_KEY=$(cat raqsh-minisign.pub)

@@ -1,6 +1,8 @@
 use crate::release_metadata::{
     CHECKSUMS_BYTES, METADATA_BYTES, PACKAGE_BYTES, SIGNATURE_BYTES, SignedRelease,
+    calendar_version, display_version,
 };
+use semver::Version;
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tauri::{
@@ -100,8 +102,10 @@ impl Session {
             Self::Installed(version) => ("installed", Some(version.clone())),
         };
         UpdateInfo {
-            current_version: app.package_info().version.to_string(),
-            version,
+            current_version: display_version(&app.package_info().version),
+            version: version.map(|version| {
+                Version::parse(&version).map_or(version, |version| display_version(&version))
+            }),
             stage,
         }
     }
@@ -143,7 +147,7 @@ async fn available_update(app: &AppHandle) -> Result<Option<Update>, String> {
         .updater_builder()
         .pubkey(key)
         .version_comparator(|current, release| {
-            release.version.pre.is_empty() && release.version > current
+            release.version.pre.is_empty() && release.version.cmp_precedence(&current).is_gt()
         });
     let endpoint = app
         .config()
@@ -181,7 +185,9 @@ async fn available_update(app: &AppHandle) -> Result<Option<Update>, String> {
         .restore_update(metadata)
         .map_err(|error| format!("Could not read the update metadata. {error}"))?;
     if let Some(update) = &result {
-        let expected = format!("{release_root}/v{}/{asset}", update.version);
+        let version = Version::parse(&update.version).map_err(|error| error.to_string())?;
+        let public_version = calendar_version(&version).ok_or("Unsupported update version.")?;
+        let expected = format!("{release_root}/v{public_version}/{asset}");
         if update.download_url.as_str() != expected {
             return Err("The update points to an unexpected release asset.".into());
         }
@@ -437,7 +443,7 @@ pub async fn install_update(
 
 #[cfg(target_os = "linux")]
 fn install(update: &Update, release: &VerifiedRelease) -> Result<(), DownloadError> {
-    let version = semver::Version::parse(&update.version)?;
+    let version = Version::parse(&update.version)?;
     crate::system_update::request(&release.signed, &release.package, &version)?;
     Ok(())
 }
@@ -457,13 +463,14 @@ fn install(update: &Update, release: &VerifiedRelease) -> Result<(), DownloadErr
     if !plist.status.success() {
         return Err("Could not read the installed app version.".into());
     }
-    let installed = semver::Version::parse(std::str::from_utf8(&plist.stdout)?.trim())?;
-    if !semver::Version::parse(&update.version)?
+    let installed = Version::parse(std::str::from_utf8(&plist.stdout)?.trim())?;
+    if !Version::parse(&update.version)?
         .cmp_precedence(&installed)
         .is_gt()
     {
         return Err(format!(
-            "Raqsh {installed} is already installed. Check again for a newer update."
+            "Raqsh {} is already installed. Check again for a newer update.",
+            display_version(&installed)
         )
         .into());
     }

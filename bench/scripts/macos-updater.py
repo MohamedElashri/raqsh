@@ -27,6 +27,7 @@ def run(*command):
     result = subprocess.run(command, capture_output=True, text=True, timeout=20)
     if result.returncode:
         raise RuntimeError(f"{command[0]} failed: {result.stderr[-1000:]}")
+    return result.stdout
 
 
 def bundle(path, desktop, helper, version, replacement=False):
@@ -52,16 +53,22 @@ def main(desktop, helper):
         (root / "project").mkdir(mode=0o700)
         initial = root / "Raqsh Fixture.app"
         replacement = root / "build" / initial.name
-        bundle(initial, desktop, helper, "0.0.0")
-        bundle(replacement, desktop, helper, "999.0.0", replacement=True)
+        current = run(desktop, "--release-metadata").splitlines()[0].removeprefix("version=")
+        year, month, _ = map(int, current.split("."))
+        year += month == 12
+        month = month % 12 + 1
+        next_version = f"{year}.{month}.1"
+        release_path = f"/download/v{month:02d}{year:04d}01"
+        bundle(initial, desktop, helper, current)
+        bundle(replacement, desktop, helper, next_version, replacement=True)
         asset = "raqsh-macos-universal.app.tar.gz"
         payload = root / asset
         run("env", "COPYFILE_DISABLE=1", "tar", "-czf", payload, "-C", replacement.parent, replacement.name)
         key = root / "fixture.key"
         run("pnpm", "exec", "tauri", "signer", "generate", "--ci", "--write-keys", key)
-        run("pnpm", "exec", "tauri", "signer", "sign", "--private-key-path", key, "--app-version", "999.0.0", payload)
+        run("pnpm", "exec", "tauri", "signer", "sign", "--private-key-path", key, "--app-version", next_version, payload)
         signature = (root / f"{asset}.sig").read_text().strip()
-        metadata = b"version=999.0.0\nschema=999\n"
+        metadata = f"version={next_version}\nschema=999\n".encode()
         checksums = root / "SHA256SUMS"
         checksums.write_text(
             f"{hashlib.sha256(metadata).hexdigest()}  RELEASE-METADATA\n"
@@ -69,16 +76,16 @@ def main(desktop, helper):
         )
         run("pnpm", "exec", "tauri", "signer", "sign", "--private-key-path", key, checksums)
         support = {
-            "/download/v999.0.0/RELEASE-METADATA": metadata,
-            "/download/v999.0.0/SHA256SUMS": checksums.read_bytes(),
-            "/download/v999.0.0/SHA256SUMS.minisig": base64.b64decode(checksums.with_suffix(".sig").read_text()),
+            f"{release_path}/RELEASE-METADATA": metadata,
+            f"{release_path}/SHA256SUMS": checksums.read_bytes(),
+            f"{release_path}/SHA256SUMS.minisig": base64.b64decode(checksums.with_suffix(".sig").read_text()),
         }
         cert, cert_key = root / "cert.pem", root / "cert.key"
         run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
             "-keyout", cert_key, "-out", cert)
 
         requests = []
-        asset_path = f"/download/v999.0.0/{asset}"
+        asset_path = f"{release_path}/{asset}"
         archive = payload.read_bytes()
 
         class Handler(BaseHTTPRequestHandler):
@@ -86,7 +93,7 @@ def main(desktop, helper):
                 requests.append(self.path)
                 if self.path == "/latest.json":
                     entry = {"url": f"https://127.0.0.1:{server.server_port}{asset_path}", "signature": signature}
-                    body = json.dumps({"version": "999.0.0", "platforms": {
+                    body = json.dumps({"version": next_version, "platforms": {
                         "darwin-aarch64": entry, "darwin-x86_64": entry,
                     }}).encode()
                 elif self.path == asset_path:

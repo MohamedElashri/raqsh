@@ -51,7 +51,7 @@ def verify(archive, legacy_deb, release_metadata):
         subprocess.run(["minisign", "-G", "-W", "-s", private_key, "-p", public_key], check=True, capture_output=True)
         signature = checksums.with_suffix(".minisig")
         metadata = downloads / "RELEASE-METADATA"
-        fixture = release_metadata.read_text().splitlines() if release_metadata else ["version=0.3.1", "schema=4"]
+        fixture = release_metadata.read_text().splitlines() if release_metadata else ["version=2026.12.1", "schema=4"]
         current_version = fixture[0].removeprefix("version=")
         current_schema = int(fixture[1].removeprefix("schema="))
 
@@ -95,9 +95,12 @@ def verify(archive, legacy_deb, release_metadata):
         if legacy_deb:
             old_package = downloads / DEB
             old_package.symlink_to(legacy_deb.resolve(strict=True))
+            old_version = subprocess.check_output(["dpkg-deb", "-f", old_package, "Version"], text=True).strip()
+            make_metadata(old_version)
             sign_checksums(checksum(old_package))
             install(env)
             assert (home / ".local/opt/raqsh/bin/raqsh-mcp").is_file()
+            make_metadata()
         sign_checksums(checksum(package))
         install(env)
 

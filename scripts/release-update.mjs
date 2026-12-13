@@ -1,10 +1,15 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const [tag, directory] = process.argv.slice(2);
-if (!/^v\d+\.\d+\.\d+$/.test(tag) || !directory) {
+if (!tag || !directory) {
   throw new Error("Expected a version tag and a release asset directory.");
 }
+const version = execFileSync("sh", [fileURLToPath(new URL("release-version.sh", import.meta.url)), tag], {
+  encoding: "utf8",
+}).trim();
 
 // Tauri stores a base64-encoded minisign file. Match each signature to the public
 // key embedded in the desktop builds before publishing the manifest.
@@ -28,4 +33,4 @@ const platforms = Object.fromEntries(Object.entries(assets).map(([target, asset]
   if (keyId(signature, 74) !== publicId) throw new Error(`Updater signing key mismatch for ${asset}.`);
   return [target, { url: `${prefix}/${asset}`, signature }];
 }));
-writeFileSync(join(directory, "latest.json"), `${JSON.stringify({ version: tag.slice(1), platforms }, null, 2)}\n`);
+writeFileSync(join(directory, "latest.json"), `${JSON.stringify({ version, platforms }, null, 2)}\n`);

@@ -7,6 +7,7 @@ on:
       - 'site/**'
       - 'install.sh'
       - 'scripts/release-key.sh'
+      - 'scripts/release-version.sh'
       - 'scripts/verify-public-release.sh'
       - 'scripts/verify-release-assets.sh'
       - '.github/workflows/pages.yml'

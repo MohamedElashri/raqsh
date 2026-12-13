@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to release
+        description: Existing vMMYYYYNN tag to release
         required: true
         type: string
 
@@ -32,12 +32,12 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          package_version=$(sh scripts/release-version.sh "$RELEASE_TAG")
           test "$GITHUB_REF_PROTECTED" = true
           commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
           git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
           version=$(git show "$commit:apps/desktop/src-tauri/Cargo.toml" | sed -n 's/^version = "\([^"]*\)"$/\1/p')
-          test "$RELEASE_TAG" = "v$version"
+          test "$version" = "$package_version"
           git grep -q -e '"--release-metadata"' "$commit" -- apps/desktop/src-tauri/src/main.rs ||
             { echo "Use a fresh tag with the signed release metadata contract." >&2; exit 1; }
           test "$(git show "$commit:branding/edition.json" | jq -er .id)" = noncommercial
@@ -70,8 +70,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/desktop/src-tauri/Cargo.toml)
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$RELEASE_TAG" = "v$version"
+          test "$version" = "$(sh scripts/release-version.sh "$RELEASE_TAG")"
           : "${RAQSH_UPDATER_PUBLIC_KEY:?The source job must provide the pinned Tauri public key}"
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           pnpm install --frozen-lockfile

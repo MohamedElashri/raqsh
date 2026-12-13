@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag of the verified draft release
+        description: vMMYYYYNN tag of the verified draft release
         required: true
         type: string
 
@@ -43,9 +43,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          package_version=$(sh scripts/release-version.sh "$RELEASE_TAG")
           test "$GITHUB_REF_PROTECTED" = true
           RELEASE_COMMIT=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
           git merge-base --is-ancestor "$RELEASE_COMMIT" "$GITHUB_SHA"
+          version=$(git show "$RELEASE_COMMIT:apps/desktop/src-tauri/Cargo.toml" | sed -n 's/^version = "\([^"]*\)"$/\1/p')
+          test "$version" = "$package_version"
           export RELEASE_COMMIT
           bash scripts/stage-release.sh publish

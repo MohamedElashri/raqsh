@@ -20,6 +20,27 @@ pub struct Release {
     pub schema: u32,
 }
 
+// Packages and updater signatures use YYYY.M.N so version ordering is chronological.
+pub fn calendar_version(version: &Version) -> Option<String> {
+    let Version {
+        major: year,
+        minor: month,
+        patch: sequence,
+        pre,
+        build,
+    } = version;
+    ((1000..=9999).contains(year)
+        && (1..=12).contains(month)
+        && *sequence <= 99
+        && pre.is_empty()
+        && build.is_empty())
+    .then(|| format!("{month:02}{year:04}{sequence:02}"))
+}
+
+pub fn display_version(version: &Version) -> String {
+    calendar_version(version).unwrap_or_else(|| version.to_string())
+}
+
 impl SignedRelease {
     pub fn verify(&self, key: &str, asset: &str, package: &[u8]) -> Result<Release, String> {
         let public_key = STANDARD
@@ -81,11 +102,25 @@ mod tests {
 
     #[test]
     fn signed_metadata_has_one_stable_version_and_schema() {
-        let release = parse("version=0.3.1\nschema=4\n").unwrap();
-        assert_eq!(release.version, Version::new(0, 3, 1));
+        let release = parse("version=2026.12.1\nschema=4\n").unwrap();
+        assert_eq!(release.version, Version::new(2026, 12, 1));
         assert_eq!(release.schema, 4);
-        assert!(parse("version=0.3.1-rc.1\nschema=4\n").is_none());
-        assert!(parse("version=0.3.1\nschema=4\nschema=5\n").is_none());
+        assert!(parse("version=2026.12.1-rc.1\nschema=4\n").is_none());
+        assert!(parse("version=2026.12.1\nschema=4\nschema=5\n").is_none());
+    }
+
+    #[test]
+    fn calendar_versions_display_padded_months_and_order_by_year_first() {
+        let legacy = Version::new(0, 2, 3);
+        let december = Version::new(2026, 12, 99);
+        let january = Version::new(2027, 1, 1);
+        assert_eq!(display_version(&legacy), "0.2.3");
+        assert_eq!(display_version(&december), "12202699");
+        assert_eq!(display_version(&january), "01202701");
+        assert!(january > december && december > legacy);
+        for invalid in ["2026.0.1", "2026.13.1", "2026.12.100", "2026.12.1+build"] {
+            assert!(calendar_version(&Version::parse(invalid).unwrap()).is_none());
+        }
     }
 
     #[test]
